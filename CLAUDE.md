@@ -5,9 +5,26 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 `tac` is a minimal, differentiable **XPBD (position-based dynamics) physics engine** in
-**JAX**. The aim is for it to grow into a **state estimator** for a bipedal robot ("gnoci")
-— estimating torso/CoM velocity from onboard sensors (IMU, joint encoders, foot contacts)
-— and to double as a differentiable physics prior for a learned world model.
+**JAX**, built around a bipedal robot ("gnoci").
+
+**Current aim (stretch goal): a diffusion world model with an XPBD prior.** One XPBD step
+gives a cheap, physically plausible guess of the next state. A diffusion model is trained
+to **transport that prior to the true next state**, learning the gap between the simple
+XPBD model and reality. So `tac` is the prior/base distribution, not the final predictor.
+Keep the XPBD step cheap, batched and differentiable, since it runs inside the
+training loop.
+
+Roadmap:
+1. **Now — MuJoCo sim as ground truth.** The model is `gnoci_v2/desc/robot.xml` (loaded via
+   `tac.io.load_mjcf` + `ModelBuilder`). MuJoCo rollouts (the `mujoco` dev dependency and the
+   `gnoci-v2` sim package from `../gnoci/gnoci-v2`) are the "true next state" the diffusion
+   model is trained toward.
+2. **Later — the real robot** that the sim models, where the true next state has to come from
+   onboard sensors (IMU, joint encoders, foot contacts). The observation/estimation work in
+   `plan.md` (sensor readings as measurement constraints) is the bridge to that stage.
+
+The earlier framing (`tac` as a standalone state estimator) is now secondary. It only
+matters as a way to get states from real-robot sensor data.
 
 ## Core abstraction
 
@@ -54,25 +71,46 @@ from day one** as `(B, N, 3)`, and velocity is implicit (Verlet: `v = x_current 
   applies linear drag) and `Gravity` (adds `g·dt²` to `x_current` only). **Inertia is the one
   effect that advances `x_previous`, and must run before Gravity** — Gravity deliberately does
   not touch `x_previous` so momentum accumulates.
+- `io/mjcf.py` — `load_mjcf(path) -> RobotSpec` (body tree, mesh verts, hinges, sites,
+  actuator → joint map, home keyframe) from a MuJoCo XML.
+- `model/builder.py` — `ModelBuilder.from_spec(spec).build() -> Model`: a PCA box per body,
+  hinge axis points, actuators, floor contacts (lowest mesh vertices) and sites. Box corners
+  are only the rigid scaffold and may poke below the floor; only contact points collide.
 - `viz/renderer.py` — `pyvista`-based interactive `Renderer(state, lines, faces)`.
-- `examples/` — `box.py`, `joint.py`, `length.py`, `gnoci.py` (open a pyvista window; need a
-  display). `assets/box.gif` is a headless recording of the box rollout, embedded in the README.
+- `examples/` — `box.py`, `joint.py`, `length.py`, `gnoci.py` (open a pyvista
+  window; need a display). `assets/box.gif` is a headless recording of the box rollout,
+  embedded in the README.
+- `gnoci_v2/` — the current robot: `desc/robot.xml` + meshes, `run.py` (tac rollout in a
+  pyvista window), `generate_rollouts.py` (MuJoCo ground-truth dataset).
 
 ## Commands
 
-Checked-in virtualenv at `venv/` (Python 3.12). Prefer `venv/bin/python`.
+uv-managed project; the virtualenv is `.venv/` (Python ≥ 3.12). Prefer `.venv/bin/python`.
 
 ```bash
-# install editable with dev + viz extras
-venv/bin/python -m pip install -e ".[dev,viz]"
+# sync deps incl. the viz extra (a plain `uv sync` uninstalls pyvista/vtk)
+uv sync --extra viz
 
 # run an example (pyvista opens a window; needs a display)
-venv/bin/python examples/box.py
+.venv/bin/python examples/box.py
 
 # tests are CO-LOCATED under src/tac/**/tests/, NOT in a top-level tests/ dir.
 # pyproject's `testpaths = ["tests"]` is stale, so point pytest at src:
-venv/bin/python -m pytest src
+.venv/bin/python -m pytest src
+
+# generate MuJoCo rollouts of noisy sensor observations (o_0, a_0, …, o_T) as .npz into gnoci_v2/dataset/
+.venv/bin/python gnoci_v2/generate_rollouts.py --num-rollouts 1000 --steps 100
 ```
+
+`gnoci_v2/generate_rollouts.py` rolls out the gnoci-v2 joystick env with random actions and
+saves only what the real robot can measure: gyro, gravity direction, joint angles and joint
+velocities (18 dims), with sensor noise and fixed latency (actuators 10 ms, IMU 6 ms). Nothing else is random:
+every rollout starts at home and pushes are off. Only the sole spheres collide in
+that sim, so steps after a fall are invalid. Each rollout's `length` marks where they start.
+
+`gnoci-v2` (the MuJoCo sim package) is a **dev** dependency pointing to `../gnoci/gnoci-v2`,
+so it needs that sibling checkout; `playground` (mujoco_playground, needed by its envs) is
+also dev-only. Keep both out of the core dependencies.
 
 Note: the co-located tests are currently **stale** — they construct `State` with the old
 signature and fail at collection/first assert. Don't trust a red test suite as a signal about

@@ -24,3 +24,6 @@ tac.egg-info/
 loading-todo.md
 
 build
+# generated rollout datasets
+data/
+*.npz

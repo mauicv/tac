@@ -5,8 +5,8 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tac"
 version = "0.0.1"
-description = "Minimal differentiable XPBD physics engine / state estimator (gnoci)"
-requires-python = ">=3.10"
+description = "Minimal differentiable XPBD physics engine in JAX: the physics prior for a diffusion world model of the gnoci biped"
+requires-python = ">=3.12"
 dependencies = [
     "jax",
     "flax",
@@ -21,8 +21,13 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
+[tool.uv.sources]
+gnoci-v2 = { path = "../gnoci/gnoci-v2" }
+
 [dependency-groups]
 dev = [
+    "gnoci-v2",
     "mujoco>=3.17.0",
+    "playground==0.2.0",
     "pytest>=9.2.0",
 ]

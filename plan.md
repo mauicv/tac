@@ -1,5 +1,12 @@
 # Observations ↔ state (measurement constraints)
 
+> **Status (2026-11-21):** the project's main goal is now a diffusion world model that
+> transports an XPBD prior to the true next state, trained first against the MuJoCo sim
+> (see CLAUDE.md). This plan is **secondary**. It matters for the later real-robot stage,
+> where states have to be estimated from sensors. In the sim stage, ground-truth states
+> come straight from MuJoCo. Section C's parameter fitting is still a good way to tighten
+> the prior before the diffusion model learns the remaining gap.
+
 Goal: for training, (A) compute the robot's sensor readings from a sim `State`, and
 (B) estimate a sim `State` from real sensor readings. Then (C) fit the sim's physical
 parameters to real data.
