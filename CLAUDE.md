@@ -43,26 +43,40 @@ from day one** as `(B, N, 3)`, and velocity is implicit (Verlet: `v = x_current 
 
 ## Current state of the code (JAX)
 
-- `core/state.py` — `State(x_current, x_previous, inv_mass, control)`, a `flax.struct`
-  (immutable). `x_current`/`x_previous` are `(B, N, 3)`, `inv_mass` `(B, N)`, `control`
-  `(B, control_size)`. Build with `State.create(x_current, inv_mass, control_size=None)`
-  (keeps ≥1 control column so the per-constraint gather never hits an empty axis). Helpers:
-  `update_x`, `update_control`, `_get_x_w`.
-- `core/sim.py` — `Simulator(constraints, effects, num_iter, dt)`. `step` = `effect_step`
-  then `constraint_step`. `constraint_step` runs `num_iter` sweeps, threading a per-constraint
-  Lagrange multiplier `lam` through each `constraint.apply(state, lam, dt) -> (state, lam)`.
+- `core/state.py` — `State(x_current, x_previous, inv_mass, control, observation)`, a
+  `flax.struct` (immutable). `x_current`/`x_previous` are `(B, N, 3)`, `inv_mass` `(B, N)`,
+  `control` `(B, control_size)`, `observation` `(B, observation_size)` (measured readings,
+  only enforced by `Simulator.estimate`). Build with `State.create(x_current, inv_mass,
+  control_size=None, observation_size=None)` (keeps ≥1 column of each so gathers never hit an
+  empty axis). Helpers: `update_x`, `update_control`, `update_observation(obs)`, `_get_x_w`.
+- `core/sim.py` — `Simulator(constraints, effects, num_iter, dt, measurements=())`. `step` =
+  `effect_step` then `constraint_step` (prediction/rollout: measurements ignored). `estimate` =
+  the same but `constraint_step(state, measure=True)`, which applies `measurements` first in
+  each sweep, then `constraints` (contact last), pulling the state to `state.observation`.
+  `constraint_step` runs `num_iter` sweeps, threading a per-constraint Lagrange multiplier
+  `lam` through each `constraint.apply(state, lam, dt) -> (state, lam)`. `observe(state)`
+  returns the readings the state predicts, laid out like `state.observation`.
 - `constraints/autograd.py` — **`AutogradConstraint`**, the canonical XPBD constraint and the
   thing to match. A constraint is defined by a scalar measure `C(points)` and its autodiff
   gradient `grad_C = jax.grad(...)`. `apply` does the XPBD update
-  `Δλ = −(C + α̃λ) / (Σ wᵢ|∇ᵢC|² + α̃)`, `Δxᵢ = wᵢ ∇ᵢC Δλ`. Notable fields: `rest`
-  (`None` ⇒ captured from the build-time state; else an absolute target), `control`
-  (per-constraint index into `state.control`, `−1` = uncontrolled, added to the residual),
-  `angular_wrap` (wraps the residual into `(−π, π]` — for joint angles), `name`.
+  `Δλ = −(C + α̃λ) / (Σ wᵢ|∇ᵢC|² + α̃)`, `Δxᵢ = wᵢ ∇ᵢC Δλ`, with residual
+  `C = C(x) − target(state)`. **`target(state) -> (B, m)` is the hook** for what a constraint
+  aims at: override it (not `apply`) to change the goal while keeping the XPBD update. Default
+  target = `rest − state.control[:, control]` (no offset where `control == −1`). Notable
+  fields: `rest` (`None` ⇒ captured from the build-time state; else an absolute target),
+  `control` (per-constraint index into `state.control`, `−1` = uncontrolled), `angular_wrap`
+  (wraps the residual into `(−π, π]` — for joint angles), `name`.
 - `constraints/builders.py` — `ConstraintBuilder` + `LengthBuilder`, `FloorContactBuilder`,
   `JointBuilder`, `PlanarBuilder`. Each subclass just supplies a `C`. `add_constraint(points,
   alpha, control=-1)` greedily partitions constraints into **point-disjoint sets** (graph
   colouring) so each built `AutogradConstraint` batches a set that can be solved in parallel.
   `build(state)` returns a `list[AutogradConstraint]`.
+- `constraints/measurement.py` — **`MeasurementConstraint(AutogradConstraint)`**: overrides only
+  `target` → `state.observation[:, obs_index]` (inherits `apply`); `read(state)` = `C(x)`, the
+  predicted reading. Enforced only by `Simulator.estimate`. `MeasurementBuilder.add_constraint(points, alpha, obs_index)`.
+  `GravityBuilder(mount, component)`: IMU gravity x or y (z follows from |g| = 1 for tilts
+  < 90°); IMU axes = fixed `mount` rotation of a Gram–Schmidt frame on 3 corners of the IMU's
+  body, so it only rotates that body and leaves yaw free.
 - `constraints/hard_floor.py` — `HardFloorConstraint`, **not** XPBD: a hard projection that
   snaps penetrating points to `floor_z` and freezes their x/y (zeroes tangential velocity).
   Vectorised over a points array; matches the `apply(state, lam, dt) -> (state, lam)` interface
@@ -76,6 +90,13 @@ from day one** as `(B, N, 3)`, and velocity is implicit (Verlet: `v = x_current 
 - `model/builder.py` — `ModelBuilder.from_spec(spec).build() -> Model`: a PCA box per body,
   hinge axis points, actuators, floor contacts (lowest mesh vertices) and sites. Box corners
   are only the rigid scaffold and may poke below the floor; only contact points collide.
+  `from_spec(imu_site='imu')` also calls `add_imu`, filling `model.measurements` (pass to
+  `Simulator(..., measurements=...)`), `model.observations` (reading name → observation
+  column) and `model.imu`; `model.floor_z` is stored.
+- `model/estimate.py` — `match_state(model, observation, state=None)`: a state at rest matching
+  a reading (e.g. a dataset rollout's start): rigid pre-rotation to the measured gravity, then
+  the measurement + rigid constraints, then dropped onto the floor. Joint-angle and contact
+  measurements are still to do.
 - `viz/renderer.py` — `pyvista`-based interactive `Renderer(state, lines, faces)`.
 - `examples/` — `box.py`, `joint.py`, `length.py`, `gnoci.py` (open a pyvista
   window; need a display). `assets/box.gif` is a headless recording of the box rollout,

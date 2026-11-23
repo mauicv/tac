@@ -20,7 +20,16 @@ from tac.constraints.builders import ConstraintBuilder, JointBuilder, LengthBuil
 from tac.core.state import State
 from tac.effects.inertial import Gravity, Inertia
 from tac.io.mjcf import RobotSpec
-from tac.model.geometry import OrientedBox, oriented_box, patch_corners
+from tac.model.geometry import OrientedBox, box_frame_corners, oriented_box, patch_corners
+from tac.constraints.measurement import GravityBuilder, MeasurementBuilder, imu_mount
+
+
+@dataclass
+class Imu:
+    site: str
+    points: list[int]            # body corners [origin, +axis0, +axis1] the IMU frame is built from
+    mount: np.ndarray            # (3, 3) row k = IMU axis k in that corner frame
+    columns: tuple[int, int]     # observation columns of gravity x, y
 
 
 @dataclass
@@ -36,6 +45,10 @@ class Model:
     boxes: dict[str, OrientedBox]
     lines: list[tuple[int, int]] # for the Renderer
     faces: list[list[int]]       # box faces (quads) for the Renderer
+    floor_z: float | None = None # height of the hard floor (None: no contacts)
+    measurements: list = field(default_factory=list)        # MeasurementConstraints
+    observations: dict[str, int] = field(default_factory=dict)  # reading name -> observation column
+    imu: Imu | None = None
 
 
 @dataclass
@@ -52,6 +65,11 @@ class ModelBuilder:
     actuators: dict[str, int] = field(default_factory=dict)
     contacts: dict[str, list[int]] = field(default_factory=dict)
     sites: dict[str, int] = field(default_factory=dict)
+    site_bodies: dict[str, str] = field(default_factory=dict)
+    site_rots: dict[str, np.ndarray] = field(default_factory=dict)   # (3, 3) columns = axes
+    imu: Imu | None = None
+    observations: dict[str, int] = field(default_factory=dict)
+    measurement_builders: list[MeasurementBuilder] = field(default_factory=list)
     boxes: dict[str, OrientedBox] = field(default_factory=dict)
     lines: list[tuple[int, int]] = field(default_factory=list)
     faces: list[list[int]] = field(default_factory=list)
@@ -169,8 +187,9 @@ class ModelBuilder:
             self.lines += list(zip(loop, loop[1:] + loop[:1]))
         return ids
 
-    def add_site(self, name: str, body: str, pos: np.ndarray) -> int:
-        """Named point (e.g. IMU) rigidly attached to `body` by 8 lengths to its corners."""
+    def add_site(self, name: str, body: str, pos: np.ndarray, rot: np.ndarray | None = None) -> int:
+        """Named point (e.g. IMU) rigidly attached to `body` by 8 lengths to its corners.
+        `rot` (3, 3) is the site's world-frame orientation (columns = its axes), if known."""
         if name in self.sites:
             raise ValueError(f"site {name} already added")
         if body not in self.bodies:
@@ -179,12 +198,45 @@ class ModelBuilder:
         for c in self.bodies[body]:
             self.lengths.add_constraint([i, c], self.alpha)
         self.sites[name] = i
+        self.site_bodies[name] = body
+        if rot is not None:
+            self.site_rots[name] = np.asarray(rot, dtype=np.float64)
         return i
 
+    def _add_observation(self, name: str) -> int:
+        if name in self.observations:
+            raise ValueError(f"observation {name} already added")
+        self.observations[name] = len(self.observations)
+        return self.observations[name]
+
+    def add_imu(self, site: str, alpha: float = 0.0) -> Imu:
+        """Gravity measurement at `site` (which needs an orientation): observation columns
+        `{site}_gravity_x`, `{site}_gravity_y`, one measurement constraint each. The IMU
+        frame is a fixed rotation of a Gram–Schmidt frame on 3 corners of the site's body.
+        `alpha` is the compliance (sensor trust; 0 = hard)."""
+        if self.imu is not None:
+            raise ValueError("only one IMU is supported")
+        if site not in self.site_rots:
+            raise ValueError(f"imu: site {site} not added, or added without an orientation")
+        points = box_frame_corners(self.bodies[self.site_bodies[site]])
+        mount = imu_mount(np.stack([self.positions[i] for i in points]), self.site_rots[site])
+        columns = []
+        for k in (0, 1):
+            name = f"{site}_gravity_{'xy'[k]}"
+            column = self._add_observation(name)
+            gb = GravityBuilder(mount, component=k, name=name)
+            gb.add_constraint(points, alpha, obs_index=column)
+            self.measurement_builders.append(gb)
+            columns.append(column)
+        self.imu = Imu(site=site, points=points, mount=mount, columns=tuple(columns))
+        return self.imu
+
     @classmethod
-    def from_spec(cls, spec: RobotSpec, contact_eps: float = 0.0015, **kwargs) -> ModelBuilder:
+    def from_spec(cls, spec: RobotSpec, contact_eps: float = 0.0015,
+                  imu_site: str | None = 'imu', **kwargs) -> ModelBuilder:
         """Build from a loaded robot. Contacts: per body, the mesh vertices within
-        `contact_eps` of the robot's lowest point (reduced to ≤4 corners)."""
+        `contact_eps` of the robot's lowest point (reduced to ≤4 corners). The IMU is the
+        site named `imu_site`, if the robot has one."""
         builder = cls(**kwargs)
         for body in spec.bodies.values():
             builder.add_body(body.name, body.verts)
@@ -193,7 +245,9 @@ class ModelBuilder:
         for a in spec.actuators:
             builder.add_actuator(a.name, a.joint)
         for site in spec.sites.values():
-            builder.add_site(site.name, site.body, site.pos)
+            builder.add_site(site.name, site.body, site.pos, site.rot)
+        if imu_site in spec.sites:
+            builder.add_imu(imu_site)
         z_min = min(b.verts[:, 2].min() for b in spec.bodies.values())
         for b in spec.bodies.values():
             patch = b.verts[b.verts[:, 2] < z_min + contact_eps]
@@ -225,6 +279,7 @@ class ModelBuilder:
             x_current=jnp.broadcast_to(x, (batch, *x.shape)),                # (B, N, 3)
             inv_mass=jnp.broadcast_to(w, (batch, *w.shape)),                 # (B, N)
             control_size=len(self.actuators),                                 # (B, n_act)
+            observation_size=len(self.observations),                          # (B, n_obs)
         )
         constraints = [
             *self._build(self.lengths, state),
@@ -235,6 +290,7 @@ class ModelBuilder:
             if floor_z is None:   # default: the floor is where the contacts are at build time
                 floor_z = float(min(self.positions[i][2] for i in contact_ids))
             constraints.append(HardFloorConstraint.create(contact_ids, floor_z))   # last
+        measurements = [m for mb in self.measurement_builders for m in mb.build(state)]
         dynamic = jnp.asarray(np.flatnonzero(np.asarray(self.inv_mass) > 0), dtype=jnp.int32)
         effects = [
             Inertia(dynamic, jnp.array([friction], dtype=jnp.float32)),
@@ -252,4 +308,8 @@ class ModelBuilder:
             boxes=dict(self.boxes),
             lines=list(self.lines),
             faces=[list(f) for f in self.faces],
+            floor_z=floor_z if contact_ids else None,
+            measurements=measurements,
+            observations=dict(self.observations),
+            imu=self.imu,
         )

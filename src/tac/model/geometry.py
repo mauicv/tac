@@ -57,6 +57,12 @@ class OrientedBox:
                 if np.sum(_SIGNS[i] != _SIGNS[j]) == 1]
 
 
+def box_frame_corners(corners: list[int]) -> list[int]:
+    """[origin, +axis0, +axis1] of a box's 8 corner ids: corner i has signs _SIGNS[i], so
+    corners 4 and 2 are corner 0 moved along box axes 0 and 1."""
+    return [corners[0], corners[4], corners[2]]
+
+
 def principal_axes(verts: np.ndarray) -> np.ndarray:
     """(V, 3) -> (3, 3) rows = principal axes, descending variance, right-handed."""
     centered = verts - verts.mean(axis=0)

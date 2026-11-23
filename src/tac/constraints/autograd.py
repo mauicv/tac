@@ -65,15 +65,25 @@ class AutogradConstraint():
             angular_wrap=angular_wrap,
         )
 
-    def apply(self, state: State, lam: jnp.ndarray, dt: float, **kwargs):
-        B = state.x_current.shape[0]
-        _alpha = self.alpha[None, :, None]/dt**2
-        x, w = state._get_x_w(self.idx)                                             # (B, N, k, 3), (B, N, k, 1)
-        C = self.C(x) - self.rest                                                   # (B, m)
+    def target(self, state: State) -> jnp.ndarray:
+        """(B, m) the value each constraint drives `C(x)` towards; `apply` solves
+        `C(x) - target(state) = 0` (wrapped into (-pi, pi] if `angular_wrap`).
+
+        This is the one hook a subclass overrides to change *what* a constraint aims
+        for without touching the XPBD update itself (gradient, compliance, multiplier).
+        Here: `rest` minus the control offset `state.control[:, control]` (uncontrolled
+        constraints, `control == -1`, get no offset), so an actuator's control shifts the
+        rest value. `MeasurementConstraint` overrides it to read `state.observation`.
+        """
         idx = jnp.clip(self.control, 0)                                             # (m,)
         offset = state.control[:, idx]                                              # (B, m)
         offset = jnp.where(self.control >= 0, offset, 0.0)                          # (B, m)
-        C = C + offset                                                              # (B, m)
+        return self.rest - offset                                                   # (B, m)
+
+    def apply(self, state: State, lam: jnp.ndarray, dt: float, **kwargs):
+        _alpha = self.alpha[None, :, None]/dt**2
+        x, w = state._get_x_w(self.idx)                                             # (B, m, k, 3), (B, m, k, 1)
+        C = self.C(x) - self.target(state)                                          # (B, m)
         if self.angular_wrap:
             # angular residual: take the shortest way round the ±pi seam so an
             # actuator moves 20deg across the seam instead of 340deg the long way.

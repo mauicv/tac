@@ -41,6 +41,7 @@ class Site:
     name: str
     body: str                          # component
     pos: np.ndarray                    # (3,) world frame
+    rot: np.ndarray                    # (3, 3) world frame; columns = the site's x, y, z axes
 
 
 @dataclass
@@ -69,7 +70,7 @@ _ATTRS = {
     'freejoint': {'name'},
     'joint': {'name', 'type', 'axis', 'range', 'pos'},
     'geom': {'type', 'mesh', 'pos', 'quat'},
-    'site': {'name', 'pos'},
+    'site': {'name', 'pos', 'quat'},
     'actuator': set(),
     'keyframe': set(),
     'key': {'name', 'qpos', 'ctrl'},
@@ -207,8 +208,8 @@ def load_mjcf(path: str | Path) -> RobotSpec:
             bodies[comp].meshes.append(mesh)
 
         for s in el.findall('site'):
-            sites[s.get('name')] = Site(
-                name=s.get('name'), body=comp, pos=P + R @ _vec(s, 'pos', '0 0 0'))
+            sp, sr = _local(s)
+            sites[s.get('name')] = Site(name=s.get('name'), body=comp, pos=P + R @ sp, rot=R @ sr)
 
         for child in el.findall('body'):
             walk(child, comp, P, R)
