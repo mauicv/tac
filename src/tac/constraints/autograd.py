@@ -9,7 +9,8 @@ from typing import Callable
 @struct.dataclass
 class AutogradConstraint():
     idx: jnp.ndarray
-    alpha: jnp.ndarray
+    alpha: jnp.ndarray       # (m,) compliance (inverse stiffness)
+    beta: jnp.ndarray        # (m,) damping; acts only where alpha > 0 (gamma = alpha*beta/dt)
     scale: jnp.ndarray
     control: jnp.ndarray
     rest: jnp.ndarray
@@ -31,11 +32,14 @@ class AutogradConstraint():
             name: str = None,
             angular_wrap: bool = False,
             control: jnp.ndarray = None,
+            beta: jnp.ndarray = None,
         ):
         N = state.x_current.shape[1]
         points = jnp.asarray(points, dtype=jnp.int32)
         alpha = jnp.asarray(alpha, dtype=jnp.float32)
         n, k = points.shape
+        beta = jnp.zeros(n) if beta is None else beta
+        beta = jnp.broadcast_to(jnp.asarray(beta, dtype=jnp.float32), (n,))
         idx = points.reshape(-1)
         counts = jnp.bincount(idx, length=N)
         scale = (1.0 / counts[idx]).reshape(n, k, 1)
@@ -55,6 +59,7 @@ class AutogradConstraint():
         return cls(
             idx=points,
             alpha=alpha,
+            beta=beta,
             scale=scale,
             control=control,
             rest=rest,
@@ -81,8 +86,19 @@ class AutogradConstraint():
         return self.rest - offset                                                   # (B, m)
 
     def apply(self, state: State, lam: jnp.ndarray, dt: float, **kwargs):
-        _alpha = self.alpha[None, :, None]/dt**2
+        """XPBD update with constraint damping (Macklin et al. 2016, eq. 26):
+
+            Δλ = −(C + α̃λ + γ ∇C·(x − x_prev)) / ((1 + γ) Σ wᵢ|∇ᵢC|² + α̃),
+            α̃ = α/dt²,  γ = α̃ β̃ / dt = α β / dt  (β̃ = dt² β).
+
+        `x_prev` is the position at the start of the step (`Inertia` leaves it in
+        `state.x_previous`), so ∇C·(x − x_prev) is the change of C over the step. β = 0, or
+        α = 0 (a rigid constraint has no motion along C to damp), gives γ = 0: plain XPBD.
+        """
+        _alpha = self.alpha[None, :, None]/dt**2                                    # (1, m, 1)
+        gamma = (self.alpha * self.beta)[None, :, None]/dt                          # (1, m, 1)
         x, w = state._get_x_w(self.idx)                                             # (B, m, k, 3), (B, m, k, 1)
+        x_prev = state.x_previous[:, self.idx.reshape(-1)].reshape(x.shape)         # (B, m, k, 3)
         C = self.C(x) - self.target(state)                                          # (B, m)
         if self.angular_wrap:
             # angular residual: take the shortest way round the ±pi seam so an
@@ -91,8 +107,9 @@ class AutogradConstraint():
         grad = self.grad_C(x)                                                       # (B, m, k, 3)
         g2 = (grad * grad).sum(-1)[..., None]                                       # (B, m, k, 1)
         w_sum = (w * g2).sum(-2)                                                    # (B, m, 1)
-        residual = - (C[..., None] + _alpha * lam)                                  
-        denom = jnp.clip(w_sum + _alpha, min=1e-6)
+        dC = (grad * (x - x_prev)).sum((-2, -1))[..., None]                         # (B, m, 1) change of C this step
+        residual = - (C[..., None] + _alpha * lam + gamma * dC)                     # (B, m, 1)
+        denom = jnp.clip((1 + gamma) * w_sum + _alpha, min=1e-6)
         d_lambda = residual / denom                                                 # (B, m, 1)
         upd = x + w * grad * d_lambda[:, :, :, None] * self.scale[None, :, :, :]    # (B, m, k, 3)
         state = state.update_x(self.idx, upd)

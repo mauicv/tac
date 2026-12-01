@@ -55,6 +55,8 @@ class Model:
 class ModelBuilder:
     alpha: float = 0.0           # compliance of rigid-body lengths
     actuator_alpha: float = 0.0  # compliance of actuated joint angles
+    beta: float = 0.0            # damping of rigid-body lengths (no effect while alpha = 0)
+    actuator_beta: float = 0.0   # damping of actuated joint angles (needs actuator_alpha > 0)
     min_half: float = 0.003      # minimum box half-extent (m)
 
     positions: list[np.ndarray] = field(default_factory=list)
@@ -92,7 +94,7 @@ class ModelBuilder:
         box = oriented_box(verts, min_half=self.min_half)
         ids = [self._add_point(c) for c in box.corners]
         for i, j in itertools.combinations(ids, 2):
-            self.lengths.add_constraint([i, j], self.alpha)
+            self.lengths.add_constraint([i, j], self.alpha, beta=self.beta)
         self.bodies[name] = ids
         self.boxes[name] = box
         self.lines += [(ids[i], ids[j]) for i, j in box.edges]
@@ -130,7 +132,7 @@ class ModelBuilder:
                self._add_point(anchor + half_length * axis))
         for p in ids:
             for c in self.bodies[parent] + self.bodies[child]:
-                self.lengths.add_constraint([p, c], self.alpha)
+                self.lengths.add_constraint([p, c], self.alpha, beta=self.beta)
         self.joints[name] = ids
         self.joint_bodies[name] = (parent, child)
         self.lines.append(ids)
@@ -162,7 +164,8 @@ class ModelBuilder:
         parent, child = self.joint_bodies[joint]
         arms = [self._farthest_corner(child, axis_ids), self._farthest_corner(parent, axis_ids)]
         column = len(self.actuators)
-        self.angles.add_constraint([*axis_ids, *arms], self.actuator_alpha, control=column)
+        self.angles.add_constraint([*axis_ids, *arms], self.actuator_alpha, control=column,
+                                   beta=self.actuator_beta)
         self.actuators[name] = column
         return column
 
@@ -178,7 +181,7 @@ class ModelBuilder:
         ids = [self._add_point(p) for p in points]
         for p in ids:
             for c in self.bodies[body]:
-                self.lengths.add_constraint([p, c], self.alpha)
+                self.lengths.add_constraint([p, c], self.alpha, beta=self.beta)
         self.contacts.setdefault(body, []).extend(ids)
         if len(ids) >= 3:
             d = points[:, :2] - points[:, :2].mean(axis=0)
@@ -196,7 +199,7 @@ class ModelBuilder:
             raise ValueError(f"site {name}: body {body} not added yet")
         i = self._add_point(pos)
         for c in self.bodies[body]:
-            self.lengths.add_constraint([i, c], self.alpha)
+            self.lengths.add_constraint([i, c], self.alpha, beta=self.beta)
         self.sites[name] = i
         self.site_bodies[name] = body
         if rot is not None:

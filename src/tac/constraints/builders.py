@@ -16,13 +16,17 @@ class ConstraintBuilder:
             'covered_points': set(),
             'name': self.name,
             'controls': [],
+            'betas': [],
         }]
 
     def add_constraint(self,
             points: List[int],
             alpha: float,
             control: int = -1,
+            beta: float = 0.0,
         ):
+        """`alpha`: compliance; `control`: column of state.control offsetting the target
+        (-1 = none); `beta`: damping (only acts when alpha > 0)."""
         constraint_points = set(points)
         options = []
         for i, item in enumerate(self.constraint_sets):
@@ -33,6 +37,7 @@ class ConstraintBuilder:
                 'points': [points],
                 'alphas': [alpha],
                 'controls': [control],
+                'betas': [beta],
                 'covered_points': constraint_points,
                 'name': self.name,
             })
@@ -41,6 +46,7 @@ class ConstraintBuilder:
             self.constraint_sets[ind]['points'].append(points)
             self.constraint_sets[ind]['alphas'].append(alpha)
             self.constraint_sets[ind]['controls'].append(control)
+            self.constraint_sets[ind]['betas'].append(beta)
             self.constraint_sets[ind]['covered_points'].update(constraint_points)
         return self
 
@@ -55,7 +61,8 @@ class ConstraintBuilder:
                 rest=self.rest,
                 name=cs['name'],
                 angular_wrap=self.angular_wrap,
-                control=cs['controls']
+                control=cs['controls'],
+                beta=cs['betas'],
             )
             constraints.append(constraint)
         return constraints
