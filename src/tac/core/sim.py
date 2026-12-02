@@ -4,6 +4,7 @@ from tac.core.state import State
 from tac.constraints.autograd import AutogradConstraint
 from typing import List, Sequence, Union
 from tac.effects.inertial import Inertia, Gravity
+from tac.core.masses import Masses
 import jax.numpy as jnp
 
 
@@ -12,6 +13,7 @@ class Simulator:
             self,
             constraints: List[AutogradConstraint],
             effects: List[Union[Inertia, Gravity]],
+            masses: Masses,
             num_iter: int = 10,
             dt: float = 0.01,
             measurements: Sequence = (),
@@ -21,8 +23,12 @@ class Simulator:
         `constraints` (whose last entry should be contact, so contact stays last), so the
         state follows the readings in `state.observation`.
 
+        `masses`: the per-point masses (the XPBD weights), a model parameter like the
+        compliances; the `State` only carries positions, controls and observations.
+
         Parameters: `params()` returns the learnable values as a pytree,
-            {'constraints': [dict per constraint], 'measurements': [...], 'effects': [...]}
+            {'constraints': [dict per constraint], 'measurements': [...], 'effects': [...],
+             'masses': {'log_mass': (N,)} or {}}
         (one dict per constraint object, i.e. per colour set, `{}` where it isn't learnable;
         values in log space). `update(params)` returns a new simulator with them written
         in; it never changes this one. To learn them, call `update` inside the
@@ -32,6 +38,7 @@ class Simulator:
             g = jax.grad(loss)(sim.params(), state)
         """
         self.effects = effects
+        self.masses = masses
         self.constraints = constraints
         self.measurements = list(measurements)
         self.num_iter = num_iter
@@ -46,6 +53,7 @@ class Simulator:
             'constraints': get(self.constraints),
             'measurements': get(self.measurements),
             'effects': get(self.effects),
+            'masses': self.masses.params(),
         }
 
     def update(self, params: dict) -> Simulator:
@@ -53,22 +61,28 @@ class Simulator:
         constraints and effects; this one is unchanged. Only rebuilds the (small) pytrees,
         so it costs nothing extra under `jit`. Raises if `params` doesn't match this
         simulator's layout (e.g. params saved from a differently built model)."""
+        shapes = lambda d: {k: jnp.shape(v) for k, v in d.items()}
+
         def put(kind, objs, ps):
             if len(ps) != len(objs):
                 raise ValueError(f"params[{kind!r}]: {len(ps)} entries for {len(objs)} objects")
             out = []
             for i, (o, p) in enumerate(zip(objs, ps)):
                 expected = o.params() if hasattr(o, 'params') else {}
-                shapes = lambda d: {k: jnp.shape(v) for k, v in d.items()}
                 if shapes(p) != shapes(expected):
                     name = getattr(o, 'name', type(o).__name__)
                     raise ValueError(f"params[{kind!r}][{i}] ({name}): got {shapes(p)}, "
                                      f"expected {shapes(expected)}")
                 out.append(o.with_params(p) if p else o)
             return out
+
+        if shapes(params['masses']) != shapes(self.masses.params()):
+            raise ValueError(f"params['masses']: got {shapes(params['masses'])}, "
+                             f"expected {shapes(self.masses.params())}")
         return Simulator(
             put('constraints', self.constraints, params['constraints']),
             put('effects', self.effects, params['effects']),
+            self.masses.with_params(params['masses']),
             num_iter=self.num_iter,
             dt=self.dt,
             measurements=put('measurements', self.measurements, params['measurements']),
@@ -84,12 +98,13 @@ class Simulator:
         """`num_iter` solver sweeps over `constraints` (preceded by `measurements` if
         `measure`), threading one Lagrange multiplier per constraint through the sweeps."""
         b = state.x_current.shape[0]
+        inv_mass = self.masses.inv_mass()                                           # (N,)
         ordered = [*self.measurements, *self.constraints] if measure else self.constraints
         lambdas = [jnp.zeros((b, *constraint.lambda_shape)) for constraint in ordered]
         for _ in range(self.num_iter):
             new_lambdas = []
             for lambda_val, constraint in zip(lambdas, ordered):
-                state, lambda_val = constraint.apply(state, lambda_val, self.dt)
+                state, lambda_val = constraint.apply(state, lambda_val, self.dt, inv_mass=inv_mass)
                 new_lambdas.append(lambda_val)
             lambdas = new_lambdas
         return state

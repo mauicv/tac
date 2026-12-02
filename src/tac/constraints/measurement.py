@@ -52,7 +52,7 @@ class MeasurementConstraint(AutogradConstraint):
 
     def read(self, state: State) -> jnp.ndarray:
         """(B, m) the readings this state predicts."""
-        x, _ = state._get_x_w(self.idx)                                             # (B, m, k, 3)
+        x = state._get_x(self.idx)                                                  # (B, m, k, 3)
         return self.C(x)                                                            # (B, m)
 
     def target(self, state: State) -> jnp.ndarray:

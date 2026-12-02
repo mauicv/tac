@@ -1,6 +1,7 @@
 import pyvista as pv
 from tac.core.state import State
 from tac.core.sim import Simulator
+from tac.core.masses import Masses
 from tac.constraints.builders import PlanarBuilder, LengthBuilder, JointBuilder
 from tac.constraints.hard_floor import HardFloorConstraint
 from tac.viz.renderer import Renderer
@@ -72,11 +73,8 @@ def build_env():
         [5.0, 5.0, -0.0],                                                   # 35: Floor point 4
     ])[None]
 
-    inv_mass=jnp.ones(36)[None]
-
     state = State.create(
         x_current=points,
-        inv_mass=inv_mass,
         control_size=10,
     )
 
@@ -151,6 +149,7 @@ def build_env():
             Inertia(jnp.arange(33), jnp.array([0.0])),
             Gravity(jnp.arange(33), jnp.array([0.0, 0.0, -9.81]))
         ],
+        masses=Masses.create(36, total_mass=36.0),  # 1 per point
         num_iter=1,
         dt=DT,
     )

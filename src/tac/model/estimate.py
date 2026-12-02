@@ -56,7 +56,7 @@ def match_state(model, observation: jnp.ndarray, state: State | None = None, num
         s = model.state
         bcast = lambda a: jnp.broadcast_to(a[:1], (B, *a.shape[1:]))
         state = s.replace(**{f: bcast(getattr(s, f)) for f in
-                             ('x_current', 'x_previous', 'inv_mass', 'control',
+                             ('x_current', 'x_previous', 'control',
                               'observation')})
     state = state.update_observation(observation)
     if model.imu is not None:
@@ -65,7 +65,8 @@ def match_state(model, observation: jnp.ndarray, state: State | None = None, num
     # x - x_previous) would hold the pose back where it started
     rigid = [c.replace(beta=jnp.zeros_like(c.beta)) for c in model.constraints
              if isinstance(c, AutogradConstraint)]
-    sim = Simulator(rigid, [], num_iter=num_iter, dt=1.0, measurements=model.measurements)
+    sim = Simulator(rigid, [], model.masses, num_iter=num_iter, dt=1.0,
+                    measurements=model.measurements)
     state = sim.constraint_step(state, measure=True)
     if on_floor and model.contacts:
         ids = jnp.asarray([i for v in model.contacts.values() for i in v])

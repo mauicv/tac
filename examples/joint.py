@@ -1,5 +1,6 @@
 from tac.core.state import State
 from tac.core.sim import Simulator
+from tac.core.masses import Masses
 from tac.viz.renderer import Renderer
 from tac.effects.inertial import Inertia, Gravity
 from tac.constraints.builders import LengthBuilder, JointBuilder
@@ -29,7 +30,6 @@ def build_env():
             [-5.0, 5.0, -1.0],  # 8
             [5.0, 5.0, -1.0],   # 9
         ])[None],
-        inv_mass=jnp.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0])[None],
         control_size=1,
     )
 
@@ -63,6 +63,7 @@ def build_env():
             Inertia(jnp.arange(6), jnp.array([0.0])),
             Gravity(jnp.arange(6), jnp.array([0.0, 0.0, -9.81]))
         ],
+        masses=Masses.create(10, total_mass=10.0),  # 1 per point (floor points 6-9 are only drawn)
         num_iter=1,
         dt=dt,
     )

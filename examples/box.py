@@ -2,6 +2,7 @@ from tac.core.state import State
 from tac.constraints.builders import LengthBuilder
 from tac.constraints.hard_floor import HardFloorConstraint
 from tac.core.sim import Simulator
+from tac.core.masses import Masses
 from tac.effects.inertial import Inertia, Gravity
 import random
 import jax.numpy as jnp
@@ -30,13 +31,8 @@ def build_env():
         [-5.0, 5.0, -1.0],
         [5.0, 5.0, -1.0],
     ])
-    inv_mass = jnp.array([
-        1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, # Cube
-        0.0, 0.0, 0.0, 0.0                      # Floor
-    ])
     state = State.create(
         x_current=points[None],
-        inv_mass=inv_mass[None],
     )
 
 
@@ -64,6 +60,7 @@ def build_env():
                 jnp.array([0.0, 0.0, -9.81])
             )
         ],
+        masses=Masses.create(12, total_mass=12.0),  # 1 per point (floor points 8-11 are only drawn)
         num_iter=1,
         dt=DT,
     )

@@ -111,7 +111,8 @@ class AutogradConstraint():
         offset = jnp.where(self.control >= 0, offset, 0.0)                          # (B, m)
         return self.rest - offset                                                   # (B, m)
 
-    def apply(self, state: State, lam: jnp.ndarray, dt: float, **kwargs):
+    def apply(self, state: State, lam: jnp.ndarray, dt: float, inv_mass: jnp.ndarray,
+              **kwargs):
         """XPBD update with constraint damping (Macklin et al. 2016, eq. 26):
 
             Δλ = −(C + α̃λ + γ ∇C·(x − x_prev)) / ((1 + γ) Σ wᵢ|∇ᵢC|² + α̃),
@@ -120,10 +121,12 @@ class AutogradConstraint():
         `x_prev` is the position at the start of the step (`Inertia` leaves it in
         `state.x_previous`), so ∇C·(x − x_prev) is the change of C over the step. β = 0, or
         α = 0 (a rigid constraint has no motion along C to damp), gives γ = 0: plain XPBD.
+        `inv_mass` (N,): every point's wᵢ (from the simulator's `Masses`).
         """
         _alpha = self.alpha[None, :, None]/dt**2                                    # (1, m, 1)
         gamma = (self.alpha * self.beta)[None, :, None]/dt                          # (1, m, 1)
-        x, w = state._get_x_w(self.idx)                                             # (B, m, k, 3), (B, m, k, 1)
+        x = state._get_x(self.idx)                                                  # (B, m, k, 3)
+        w = inv_mass[self.idx][None, ..., None]                                     # (1, m, k, 1)
         x_prev = state.x_previous[:, self.idx.reshape(-1)].reshape(x.shape)         # (B, m, k, 3)
         C = self.C(x) - self.target(state)                                          # (B, m)
         if self.angular_wrap:

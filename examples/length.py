@@ -1,6 +1,7 @@
 from tac.core.state import State
 from tac.constraints.builders import LengthBuilder
 from tac.core.sim import Simulator
+from tac.core.masses import Masses
 from tac.effects.inertial import Inertia
 import jax.numpy as jnp
 from matplotlib import pyplot as plt
@@ -14,7 +15,6 @@ def build_env(alpha: float = 1.0):
             [0.0, 0.0, 0.0],
             [1.0, 0.0, 0.0],
         ])[None],
-        inv_mass=jnp.array([1.0, 1.0])[None],
     )
     length = LengthBuilder().add_constraint([0, 1], alpha).build(state)
     inertia = Inertia(jnp.array([0, 1]), jnp.array([0.0]))
@@ -22,6 +22,7 @@ def build_env(alpha: float = 1.0):
     simulator = Simulator(
         constraints=length,
         effects=[inertia],
+        masses=Masses.create(2, total_mass=2.0),
         num_iter=2,
         dt=DT,
     )

@@ -17,6 +17,7 @@ import numpy as np
 from tac.constraints.autograd import AutogradConstraint
 from tac.constraints.hard_floor import HardFloorConstraint
 from tac.constraints.builders import ConstraintBuilder, JointBuilder, LengthBuilder
+from tac.core.masses import Masses
 from tac.core.sim import Simulator
 from tac.core.state import State
 from tac.effects.inertial import Gravity, Inertia
@@ -26,10 +27,11 @@ from tac.constraints.measurement import GravityBuilder, MeasurementBuilder, imu_
 
 
 # Default servo model: compliant + damped, so it can be learned (log-space params need
-# both > 0). Values only look right in a gnoci rollout (inv_mass = 1 per point, not
-# physical masses), so they have no physical units yet.
-ACTUATOR_ALPHA = 1e-3
-ACTUATOR_BETA = 20.0
+# both > 0). Tuned on a gnoci rollout with total_mass = 1 split evenly over its 79
+# points (~2% overshoot, ~50 ms rise on a knee step); no physical units. A heavier robot
+# (larger total_mass) behaves the same with alpha / k and beta * k, k = total_mass.
+ACTUATOR_ALPHA = 0.079
+ACTUATOR_BETA = 20.0 / 79
 
 
 @dataclass
@@ -57,11 +59,12 @@ class Model:
     measurements: list = field(default_factory=list)        # MeasurementConstraints
     observations: dict[str, int] = field(default_factory=dict)  # reading name -> observation column
     imu: Imu | None = None
+    masses: Masses | None = None # per-point masses
 
     def simulator(self, num_iter: int = 20, dt: float = 0.002) -> Simulator:
-        """A `Simulator` over this model's constraints, effects and measurements."""
-        return Simulator(self.constraints, self.effects, num_iter=num_iter, dt=dt,
-                         measurements=self.measurements)
+        """A `Simulator` over this model's constraints, effects, masses and measurements."""
+        return Simulator(self.constraints, self.effects, self.masses, num_iter=num_iter,
+                         dt=dt, measurements=self.measurements)
 
 
 @dataclass
@@ -71,10 +74,10 @@ class ModelBuilder:
     beta: float = 0.0            # damping of rigid-body lengths (no effect while alpha = 0)
     actuator_beta: float = ACTUATOR_BETA    # damping of actuated joint angles
     learn_actuators: bool = True # actuator alpha, beta are parameters (need both > 0)
+    learn_masses: bool = True    # how the total mass splits over the points is a parameter
     min_half: float = 0.003      # minimum box half-extent (m)
 
     positions: list[np.ndarray] = field(default_factory=list)
-    inv_mass: list[float] = field(default_factory=list)
     bodies: dict[str, list[int]] = field(default_factory=dict)
     joints: dict[str, tuple[int, int]] = field(default_factory=dict)
     joint_bodies: dict[str, tuple[str, str]] = field(default_factory=dict)
@@ -99,9 +102,8 @@ class ModelBuilder:
 
     # --- points -------------------------------------------------------------------------
 
-    def _add_point(self, pos: np.ndarray, inv_mass: float = 1.0) -> int:
+    def _add_point(self, pos: np.ndarray) -> int:
         self.positions.append(np.asarray(pos, dtype=np.float64))
-        self.inv_mass.append(inv_mass)
         return len(self.positions) - 1
 
     # --- components ---------------------------------------------------------------------
@@ -295,15 +297,18 @@ class ModelBuilder:
             gravity: tuple[float, float, float] = (0.0, 0.0, -9.81),
             friction: float = 0.0,
             learn_friction: bool = False,
+            total_mass: float | None = None,
         ) -> Model:
-        """`learn_friction`: the drag is a parameter (in log space, so `friction` > 0)."""
+        """`learn_friction`: the drag is a parameter (in log space, so `friction` > 0).
+        `total_mass`: the robot's mass, split evenly over its points to start with (if
+        `learn_masses` the split is learned, the total never is); None warns and uses 1."""
         if learn_friction and not friction > 0:
             raise ValueError("learn_friction needs friction > 0 (learned in log space)")
         x = jnp.asarray(np.stack(self.positions), dtype=jnp.float32)          # (N, 3)
-        w = jnp.asarray(self.inv_mass, dtype=jnp.float32)                    # (N,)
+        masses = Masses.create(len(self.positions), total_mass=total_mass,
+                               learnable=self.learn_masses)
         state = State.create(
             x_current=jnp.broadcast_to(x, (batch, *x.shape)),                # (B, N, 3)
-            inv_mass=jnp.broadcast_to(w, (batch, *w.shape)),                 # (B, N)
             control_size=len(self.actuators),                                 # (B, n_act)
             observation_size=len(self.observations),                          # (B, n_obs)
         )
@@ -317,7 +322,7 @@ class ModelBuilder:
                 floor_z = float(min(self.positions[i][2] for i in contact_ids))
             constraints.append(HardFloorConstraint.create(contact_ids, floor_z))   # last
         measurements = [m for mb in self.measurement_builders for m in mb.build(state)]
-        dynamic = jnp.asarray(np.flatnonzero(np.asarray(self.inv_mass) > 0), dtype=jnp.int32)
+        dynamic = jnp.arange(len(self.positions), dtype=jnp.int32)          # no static points
         effects = [
             Inertia(dynamic, jnp.array([friction], dtype=jnp.float32), learnable=learn_friction),
             Gravity(dynamic, jnp.asarray(gravity, dtype=jnp.float32)),
@@ -338,4 +343,5 @@ class ModelBuilder:
             measurements=measurements,
             observations=dict(self.observations),
             imu=self.imu,
+            masses=masses,
         )
