@@ -15,8 +15,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from tac.constraints.autograd import AutogradConstraint
-from tac.constraints.hard_floor import HardFloorConstraint
-from tac.constraints.builders import ConstraintBuilder, JointBuilder, LengthBuilder
+from tac.constraints.builders import (ConstraintBuilder, FloorContactBuilder,
+                                     FloorFrictionBuilder, JointBuilder, LengthBuilder)
 from tac.core.masses import Masses
 from tac.core.sim import Simulator
 from tac.core.state import State
@@ -33,6 +33,14 @@ from tac.constraints.measurement import GravityBuilder, MeasurementBuilder, imu_
 ACTUATOR_ALPHA = 0.079
 ACTUATOR_BETA = 20.0 / 79
 
+# Default floor, per contact point, at the same scale (total_mass = 1): ~1 mm of sinking
+# under the robot's weight (8 contacts), critically damped (beta ≈ 2 sqrt(m / alpha), m ≈ 1/8
+# per contact) so it lands without bouncing, and a stiff sideways grip.
+# Positive so they can be learned (log space).
+CONTACT_ALPHA = 1e-3
+CONTACT_BETA = 20.0
+FRICTION_ALPHA = 1e-4
+
 
 @dataclass
 class Imu:
@@ -45,7 +53,7 @@ class Imu:
 @dataclass
 class Model:
     state: State
-    constraints: list            # ordered: lengths -> joints -> contact
+    constraints: list            # ordered: lengths -> joints -> floor contact -> floor friction
     effects: list                # ordered: Inertia -> Gravity
     bodies: dict[str, list[int]] # body name -> 8 corner point ids
     joints: dict[str, tuple[int, int]]  # joint name -> (axis0, axis1), axis1 - axis0 ∥ +axis
@@ -55,7 +63,7 @@ class Model:
     boxes: dict[str, OrientedBox]
     lines: list[tuple[int, int]] # for the Renderer
     faces: list[list[int]]       # box faces (quads) for the Renderer
-    floor_z: float | None = None # height of the hard floor (None: no contacts)
+    floor_z: float | None = None # height of the floor (None: no contacts)
     measurements: list = field(default_factory=list)        # MeasurementConstraints
     observations: dict[str, int] = field(default_factory=dict)  # reading name -> observation column
     imu: Imu | None = None
@@ -298,12 +306,25 @@ class ModelBuilder:
             friction: float = 0.0,
             learn_friction: bool = False,
             total_mass: float | None = None,
+            contact_alpha: float = CONTACT_ALPHA,
+            contact_beta: float = CONTACT_BETA,
+            friction_alpha: float = FRICTION_ALPHA,
+            learn_contact: bool = True,
         ) -> Model:
-        """`learn_friction`: the drag is a parameter (in log space, so `friction` > 0).
+        """`friction`: linear air drag on every point (`learn_friction`: a parameter, in
+        log space, so `friction` > 0). Not the floor friction, which is `friction_alpha`.
         `total_mass`: the robot's mass, split evenly over its points to start with (if
-        `learn_masses` the split is learned, the total never is); None warns and uses 1."""
+        `learn_masses` the split is learned, the total never is); None warns and uses 1.
+
+        Floor, per contact point: `contact_alpha`, `contact_beta` are the compliance and
+        damping of the push up out of the floor (0, 0 = hard); `friction_alpha` is the
+        compliance of the sideways grip (0 = full stick). `learn_contact`: all three are
+        parameters (in log space, so all three > 0)."""
         if learn_friction and not friction > 0:
             raise ValueError("learn_friction needs friction > 0 (learned in log space)")
+        if learn_contact and not (contact_alpha > 0 and contact_beta > 0 and friction_alpha > 0):
+            raise ValueError("learn_contact needs contact_alpha, contact_beta and "
+                             "friction_alpha > 0 (learned in log space)")
         x = jnp.asarray(np.stack(self.positions), dtype=jnp.float32)          # (N, 3)
         masses = Masses.create(len(self.positions), total_mass=total_mass,
                                learnable=self.learn_masses)
@@ -320,7 +341,12 @@ class ModelBuilder:
         if contact_ids:
             if floor_z is None:   # default: the floor is where the contacts are at build time
                 floor_z = float(min(self.positions[i][2] for i in contact_ids))
-            constraints.append(HardFloorConstraint.create(contact_ids, floor_z))   # last
+            contact = FloorContactBuilder(floor_z, learnable=learn_contact)
+            grip = FloorFrictionBuilder(floor_z, learnable=learn_contact)
+            for i in contact_ids:
+                contact.add_constraint([i], contact_alpha, beta=contact_beta)
+                grip.add_constraint([i], friction_alpha)
+            constraints += [*contact.build(state), *grip.build(state)]     # last: contact, then friction
         measurements = [m for mb in self.measurement_builders for m in mb.build(state)]
         dynamic = jnp.arange(len(self.positions), dtype=jnp.int32)          # no static points
         effects = [

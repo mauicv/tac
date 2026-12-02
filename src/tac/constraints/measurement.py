@@ -1,6 +1,6 @@
 """Measurement constraints: a sensor reading as a function of the points.
 
-The same `C(points)` is used both ways:
+The same `C(points, points_prev)` is used both ways:
   - read:    `constraint.read(state)` is the reading the state predicts (state -> obs),
   - enforce: as a constraint it pulls the points towards the measured reading in
              `state.observation` (obs -> state), XPBD-style like any other constraint.
@@ -53,7 +53,8 @@ class MeasurementConstraint(AutogradConstraint):
     def read(self, state: State) -> jnp.ndarray:
         """(B, m) the readings this state predicts."""
         x = state._get_x(self.idx)                                                  # (B, m, k, 3)
-        return self.C(x)                                                            # (B, m)
+        x_prev = state.x_previous[:, self.idx.reshape(-1)].reshape(x.shape)         # (B, m, k, 3)
+        return self.C(x, x_prev)                                                    # (B, m)
 
     def target(self, state: State) -> jnp.ndarray:
         """(B, m) the measured readings: `apply` drives `C(x)` to these."""
@@ -122,7 +123,7 @@ class GravityBuilder(MeasurementBuilder):
     def __init__(self, mount: np.ndarray, component: int, name: str | None = None):
         mount = jnp.asarray(mount, dtype=jnp.float32)
 
-        def C(points: jnp.ndarray) -> jnp.ndarray:                          # (B, n, 3, 3) -> (B, n)
+        def C(points: jnp.ndarray, points_prev: jnp.ndarray) -> jnp.ndarray:  # (B, n, 3, 3) -> (B, n)
             return (imu_axes(points, mount) @ DOWN)[..., component]
 
         super().__init__(C, name=name or f"gravity_{'xyz'[component]}")

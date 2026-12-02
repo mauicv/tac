@@ -43,44 +43,58 @@ from day one** as `(B, N, 3)`, and velocity is implicit (Verlet: `v = x_current 
 
 ## Current state of the code (JAX)
 
-- `core/state.py` — `State(x_current, x_previous, inv_mass, control, observation)`, a
-  `flax.struct` (immutable). `x_current`/`x_previous` are `(B, N, 3)`, `inv_mass` `(B, N)`,
-  `control` `(B, control_size)`, `observation` `(B, observation_size)` (measured readings,
-  only enforced by `Simulator.estimate`). Build with `State.create(x_current, inv_mass,
-  control_size=None, observation_size=None)` (keeps ≥1 column of each so gathers never hit an
-  empty axis). Helpers: `update_x`, `update_control`, `update_observation(obs)`, `_get_x_w`.
-- `core/sim.py` — `Simulator(constraints, effects, num_iter, dt, measurements=())`. `step` =
+- `core/state.py` — `State(x_current, x_previous, control, observation)`, a `flax.struct`
+  (immutable). `x_current`/`x_previous` are `(B, N, 3)`, `control` `(B, control_size)`,
+  `observation` `(B, observation_size)` (measured readings, only enforced by
+  `Simulator.estimate`). Build with `State.create(x_current, control_size=None,
+  observation_size=None)` (keeps ≥1 column of each so gathers never hit an empty axis).
+  Helpers: `update_x`, `update_control`, `update_observation(obs)`, `_get_x(idx)`. Masses are
+  **not** in the state (see `Masses`).
+- `core/masses.py` — `Masses`, per-point masses, a model parameter owned by the `Simulator`:
+  mass = `total_mass * softmax(log_mass)`, `(N,)`, not batched. `total_mass` is set by the
+  user (`Masses.create(N, total_mass=...)`; `None` warns and uses 1) and never learned, since
+  scaling all masses is indistinguishable from scaling all compliances (a total of k behaves
+  like α/k, β·k); only the split between points is learnable (`learnable=True`).
+- `core/sim.py` — `Simulator(constraints, effects, masses, num_iter, dt, measurements=())`. `step` =
   `effect_step` then `constraint_step` (prediction/rollout: measurements ignored). `estimate` =
   the same but `constraint_step(state, measure=True)`, which applies `measurements` first in
   each sweep, then `constraints` (contact last), pulling the state to `state.observation`.
   `constraint_step` runs `num_iter` sweeps, threading a per-constraint Lagrange multiplier
-  `lam` through each `constraint.apply(state, lam, dt) -> (state, lam)`. `observe(state)`
-  returns the readings the state predicts, laid out like `state.observation`.
+  `lam` through each `constraint.apply(state, lam, dt, inv_mass=w) -> (state, lam)` (`w` from
+  `masses.inv_mass()`, computed once per `constraint_step`). `observe(state)` returns the readings the
+  state predicts, laid out like `state.observation`. **Learnable params are functional:**
+  `sim.params()` is a pytree `{'constraints': [...], 'measurements': [...], 'effects': [...],
+  'masses': {...}}` (log space, one dict per object, `{}` if not learnable), and
+  `sim.update(params)` returns a new `Simulator` with them written in, so a loss is
+  `loss(params, state) = f(sim.update(params).step(state))`.
 - `constraints/autograd.py` — **`AutogradConstraint`**, the canonical XPBD constraint and the
-  thing to match. A constraint is defined by a scalar measure `C(points)` and its autodiff
-  gradient `grad_C = jax.grad(...)`. `apply` does the XPBD update
-  `Δλ = −(C + α̃λ) / (Σ wᵢ|∇ᵢC|² + α̃)`, `Δxᵢ = wᵢ ∇ᵢC Δλ`, with residual
-  `C = C(x) − target(state)`. **`target(state) -> (B, m)` is the hook** for what a constraint
+  thing to match. A constraint is defined by a scalar measure `C(points, points_prev)` (the
+  points now and at the start of the step, `state.x_previous`, so it can measure motion, e.g.
+  friction; most measures ignore the second argument) and its autodiff gradient w.r.t. the
+  current points, `grad_C`. `apply` does the damped XPBD update
+  `Δλ = −(C + α̃λ + γ ∇C·(x − x_prev)) / ((1 + γ) Σ wᵢ|∇ᵢC|² + α̃)`, `Δxᵢ = wᵢ ∇ᵢC Δλ`,
+  `α̃ = α/dt²`, `γ = αβ/dt` (`beta` = damping; no effect when α = 0), with residual
+  `C = C(x, x_prev) − target(state)`. **`target(state) -> (B, m)` is the hook** for what a constraint
   aims at: override it (not `apply`) to change the goal while keeping the XPBD update. Default
   target = `rest − state.control[:, control]` (no offset where `control == −1`). Notable
   fields: `rest` (`None` ⇒ captured from the build-time state; else an absolute target),
   `control` (per-constraint index into `state.control`, `−1` = uncontrolled), `angular_wrap`
-  (wraps the residual into `(−π, π]` — for joint angles), `name`.
-- `constraints/builders.py` — `ConstraintBuilder` + `LengthBuilder`, `FloorContactBuilder`,
-  `JointBuilder`, `PlanarBuilder`. Each subclass just supplies a `C`. `add_constraint(points,
-  alpha, control=-1)` greedily partitions constraints into **point-disjoint sets** (graph
+  (wraps the residual into `(−π, π]` — for joint angles), `name`, `learnable` + `param_names`
+  (which of `alpha`, `beta` are learned, in log space, so they must be > 0).
+- `constraints/builders.py` — `ConstraintBuilder` + `LengthBuilder`, `JointBuilder`,
+  `PlanarBuilder`, and the floor: `FloorContactBuilder(floor_z)` (`C = min(0, z − floor_z)`:
+  pushes a point back up; α > 0 lets it sink, a damped spring with β; α = 0 is a hard floor)
+  and `FloorFrictionBuilder(floor_z)` (`C` = the point's sideways slide this step while
+  touching: pulls it back; α = 0 is full stick; learns α only; no Coulomb limit). Each subclass
+  just supplies a `C`. `add_constraint(points, alpha, control=-1, beta=0)` greedily partitions constraints into **point-disjoint sets** (graph
   colouring) so each built `AutogradConstraint` batches a set that can be solved in parallel.
   `build(state)` returns a `list[AutogradConstraint]`.
 - `constraints/measurement.py` — **`MeasurementConstraint(AutogradConstraint)`**: overrides only
-  `target` → `state.observation[:, obs_index]` (inherits `apply`); `read(state)` = `C(x)`, the
+  `target` → `state.observation[:, obs_index]` (inherits `apply`); `read(state)` = `C(x, x_prev)`, the
   predicted reading. Enforced only by `Simulator.estimate`. `MeasurementBuilder.add_constraint(points, alpha, obs_index)`.
   `GravityBuilder(mount, component)`: IMU gravity x or y (z follows from |g| = 1 for tilts
   < 90°); IMU axes = fixed `mount` rotation of a Gram–Schmidt frame on 3 corners of the IMU's
   body, so it only rotates that body and leaves yaw free.
-- `constraints/hard_floor.py` — `HardFloorConstraint`, **not** XPBD: a hard projection that
-  snaps penetrating points to `floor_z` and freezes their x/y (zeroes tangential velocity).
-  Vectorised over a points array; matches the `apply(state, lam, dt) -> (state, lam)` interface
-  so it drops into the same `Simulator` loop (it ignores `lam`).
 - `effects/inertial.py` — `Inertia` (Verlet predict: advances `x_previous`, carries velocity,
   applies linear drag) and `Gravity` (adds `g·dt²` to `x_current` only). **Inertia is the one
   effect that advances `x_previous`, and must run before Gravity** — Gravity deliberately does
@@ -92,7 +106,11 @@ from day one** as `(B, N, 3)`, and velocity is implicit (Verlet: `v = x_current 
   are only the rigid scaffold and may poke below the floor; only contact points collide.
   `from_spec(imu_site='imu')` also calls `add_imu`, filling `model.measurements` (pass to
   `Simulator(..., measurements=...)`), `model.observations` (reading name → observation
-  column) and `model.imu`; `model.floor_z` is stored.
+  column) and `model.imu`; `model.floor_z` is stored. `build(total_mass=..., contact_alpha,
+  contact_beta, friction_alpha, learn_contact=True)`: the floor is a contact then a friction
+  constraint per contact point, last in `model.constraints`; actuators, floor and the mass
+  split are learnable by default. `model.simulator(num_iter, dt)` builds the `Simulator`.
+  Defaults are tuned at total_mass = 1 (no physical units).
 - `model/estimate.py` — `match_state(model, observation, state=None)`: a state at rest matching
   a reading (e.g. a dataset rollout's start): rigid pre-rotation to the measured gravity, then
   the measurement + rigid constraints, then dropped onto the floor. Joint-angle and contact
@@ -143,13 +161,14 @@ as stale if it gets in the way.
 
 ## Conventions
 
-- **The `C` contract is the #1 shape gotcha.** `C: (B, n, k, 3) -> (B, n)` — it must reduce
+- **The `C` contract is the #1 shape gotcha.** `C: (B, n, k, 3), (B, n, k, 3) -> (B, n)`
+  (points now, points at the start of the step) — it must reduce
   over *both* the `k` points in each constraint *and* the coordinate axis, returning **one
   scalar per constraint** (no trailing keepdim `1`). `apply` adds the `[..., None]` itself.
   See `LengthBuilder.C` for the canonical shape.
 - **Application order:** effects first (`Inertia` → `Gravity`), then constraints; within the
-  constraint list go length/rigidity → joints/actuators → **contact last** (hard/contact
-  projections must come after anything that could pull a point back through the floor).
+  constraint list go length/rigidity → joints/actuators → **floor contact → floor friction
+  last** (contact must come after anything that could pull a point back through the floor).
 - **Batched from day one** — everything is `(B, …)` and `B > 1` is supported; document tensor
   shapes inline (e.g. `# (B, n, k, 3)`), since shape bugs are the main hazard in the batched math.
 - Prefer an **optional constructor param** (e.g. `create(..., rest=None)`, `control=-1`) over a

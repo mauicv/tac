@@ -90,9 +90,10 @@ change is needed, and the existing `C − rest + control` offset path carries th
   The z component is redundant because the vector is unit length. `U` is a closure
   constant. Normalise the measured vector first. Fixes roll/pitch only, so yaw stays
   free.
-- **Contact** (`ContactMeasurement`): a hard projection like `HardFloorConstraint`,
-  gated by the foot's flag column. When the flag is on, the foot's lowest sole point is
-  set to `floor_z` and its x/y is frozen (`x_previous.xy = x_current.xy`, no-slip). When
+- **Contact** (`ContactMeasurement`): like the floor contact + friction constraints
+  (`FloorContactBuilder`, `FloorFrictionBuilder`, α = 0), gated by the foot's flag column.
+  When the flag is on, the foot's lowest sole point is held at `floor_z` and its x/y is
+  held (no-slip). When
   the flag is off, only the normal floor applies. Height and leg odometry both come
   from this.
 

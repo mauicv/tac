@@ -11,10 +11,16 @@ from tac.core.state import State
 
 @struct.dataclass
 class AutogradConstraint():
-    """XPBD constraint defined by a scalar measure `C(points)`. If `learnable`, its
-    compliance and damping (`PARAMS`) are learnable parameters, exposed in log space by
-    `params()` (so they stay positive) and written back by `with_params()`."""
-    PARAMS = ('alpha', 'beta')
+    """XPBD constraint defined by a scalar measure `C(points, points_prev)`. If
+    `learnable`, the fields named in `param_names` (default: compliance and damping) are
+    learnable parameters, exposed in log space by `params()` (so they stay positive) and
+    written back by `with_params()`.
+
+    `C: (B, n, k, 3), (B, n, k, 3) -> (B, n)` gets the constraint's points now and at the
+    start of the step (`state.x_previous`), so it can measure motion over the step (e.g.
+    friction). Most measures ignore the second argument. Its gradient is taken with
+    respect to the current points only.
+    """
 
     idx: jnp.ndarray
     alpha: jnp.ndarray       # (m,) compliance (inverse stiffness)
@@ -28,7 +34,8 @@ class AutogradConstraint():
     grad_C: Callable = struct.field(pytree_node=False)
     name: str = struct.field(pytree_node=False)
     angular_wrap: bool = struct.field(pytree_node=False)
-    learnable: bool = struct.field(pytree_node=False)    # alpha, beta are parameters (see params())
+    learnable: bool = struct.field(pytree_node=False)    # param_names are parameters (see params())
+    param_names: tuple = struct.field(pytree_node=False) # which of ('alpha', 'beta') are learned
 
     @classmethod
     def create(
@@ -43,6 +50,7 @@ class AutogradConstraint():
             control: jnp.ndarray = None,
             beta: jnp.ndarray = None,
             learnable: bool = False,
+            param_names: tuple = ('alpha', 'beta'),
         ):
         N = state.x_current.shape[1]
         points = jnp.asarray(points, dtype=jnp.int32)
@@ -50,19 +58,25 @@ class AutogradConstraint():
         n, k = points.shape
         beta = jnp.zeros(n) if beta is None else beta
         beta = jnp.broadcast_to(jnp.asarray(beta, dtype=jnp.float32), (n,))
-        if learnable and not (np.all(np.asarray(alpha) > 0) and np.all(np.asarray(beta) > 0)):
-            raise ValueError(f"constraint {name}: learnable needs alpha > 0 and beta > 0 "
-                             "(they are learned in log space)")
+        param_names = tuple(param_names)
+        if not set(param_names) <= {'alpha', 'beta'}:
+            raise ValueError(f"constraint {name}: param_names must be from ('alpha', 'beta'), "
+                             f"got {param_names}")
+        values = {'alpha': alpha, 'beta': beta}
+        if learnable and not all(np.all(np.asarray(values[p]) > 0) for p in param_names):
+            raise ValueError(f"constraint {name}: learnable needs {' and '.join(param_names)} "
+                             "> 0 (learned in log space)")
         idx = points.reshape(-1)
         counts = jnp.bincount(idx, length=N)
         scale = (1.0 / counts[idx]).reshape(n, k, 1)
         lambda_shape = (n, 1)
         if rest is None:
             x = state.x_current[:, idx].reshape(-1, n, k, 3)
-            rest = C(x)[0]
+            x_prev = state.x_previous[:, idx].reshape(-1, n, k, 3)
+            rest = C(x, x_prev)[0]
         else:
             rest = jnp.asarray(rest, dtype=jnp.float32)
-        grad_C = jax.grad(lambda x: C(x).sum())
+        grad_C = jax.grad(lambda x, x_prev: C(x, x_prev).sum())    # w.r.t. x only
 
         if control is None:
             control = -jnp.ones(n, dtype=jnp.int32)
@@ -82,19 +96,21 @@ class AutogradConstraint():
             name=name,
             angular_wrap=angular_wrap,
             learnable=learnable,
+            param_names=param_names,
         )
 
     def params(self) -> dict:
-        """Learnable parameters: `{'log_alpha': (m,), 'log_beta': (m,)}`, or `{}`."""
+        """Learnable parameters: `{'log_<name>': (m,)}` for each of `param_names`
+        (default `log_alpha`, `log_beta`), or `{}`."""
         if not self.learnable:
             return {}
-        return {f'log_{n}': jnp.log(getattr(self, n)) for n in self.PARAMS}
+        return {f'log_{n}': jnp.log(getattr(self, n)) for n in self.param_names}
 
     def with_params(self, params: dict) -> AutogradConstraint:
         """A copy with `params` (laid out as `params()`) written in."""
         if not self.learnable:
             return self
-        return self.replace(**{n: jnp.exp(params[f'log_{n}']) for n in self.PARAMS})
+        return self.replace(**{n: jnp.exp(params[f'log_{n}']) for n in self.param_names})
 
     def target(self, state: State) -> jnp.ndarray:
         """(B, m) the value each constraint drives `C(x)` towards; `apply` solves
@@ -128,12 +144,12 @@ class AutogradConstraint():
         x = state._get_x(self.idx)                                                  # (B, m, k, 3)
         w = inv_mass[self.idx][None, ..., None]                                     # (1, m, k, 1)
         x_prev = state.x_previous[:, self.idx.reshape(-1)].reshape(x.shape)         # (B, m, k, 3)
-        C = self.C(x) - self.target(state)                                          # (B, m)
+        C = self.C(x, x_prev) - self.target(state)                                  # (B, m)
         if self.angular_wrap:
             # angular residual: take the shortest way round the ±pi seam so an
             # actuator moves 20deg across the seam instead of 340deg the long way.
             C = (C + jnp.pi) % (2 * jnp.pi) - jnp.pi
-        grad = self.grad_C(x)                                                       # (B, m, k, 3)
+        grad = self.grad_C(x, x_prev)                                               # (B, m, k, 3)
         g2 = (grad * grad).sum(-1)[..., None]                                       # (B, m, k, 1)
         w_sum = (w * g2).sum(-2)                                                    # (B, m, 1)
         dC = (grad * (x - x_prev)).sum((-2, -1))[..., None]                         # (B, m, 1) change of C this step

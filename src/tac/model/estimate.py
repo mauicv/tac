@@ -8,6 +8,8 @@ from tac.constraints.measurement import DOWN, imu_axes
 from tac.core.sim import Simulator
 from tac.core.state import State
 
+FLOOR = ('floor_contact', 'floor_friction')     # constraint names left out of the static solve
+
 
 def _rotate_to_gravity(model, state: State) -> State:
     """Rigidly rotate every point (about the IMU frame origin) by the smallest rotation
@@ -64,7 +66,7 @@ def match_state(model, observation: jnp.ndarray, state: State | None = None, num
     # no floor; and no damping: this is a static solve, and damping (which resists
     # x - x_previous) would hold the pose back where it started
     rigid = [c.replace(beta=jnp.zeros_like(c.beta)) for c in model.constraints
-             if isinstance(c, AutogradConstraint)]
+             if isinstance(c, AutogradConstraint) and c.name not in FLOOR]
     sim = Simulator(rigid, [], model.masses, num_iter=num_iter, dt=1.0,
                     measurements=model.measurements)
     state = sim.constraint_step(state, measure=True)

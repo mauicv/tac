@@ -1,6 +1,5 @@
 from tac.core.state import State
-from tac.constraints.builders import LengthBuilder
-from tac.constraints.hard_floor import HardFloorConstraint
+from tac.constraints.builders import LengthBuilder, FloorContactBuilder, FloorFrictionBuilder
 from tac.core.sim import Simulator
 from tac.core.masses import Masses
 from tac.effects.inertial import Inertia, Gravity
@@ -41,14 +40,19 @@ def build_env():
         for j in range(i+1, 8):
             lb.add_constraint([i, j], alpha)
 
-    hard_floor_constraint = HardFloorConstraint.create(points=[0, 1, 2, 3, 4, 5, 6, 7], floor_z=-1.0)
+    # hard floor (alpha = 0) with full stick (friction alpha = 0)
+    contact, grip = FloorContactBuilder(-1.0), FloorFrictionBuilder(-1.0)
+    for i in range(8):
+        contact.add_constraint([i], 0.0)
+        grip.add_constraint([i], 0.0)
+    floor = [*contact.build(state), *grip.build(state)]
 
     length_constraints = lb.build(state)
 
     simulator = Simulator(
         constraints=[
             *length_constraints,
-            hard_floor_constraint,
+            *floor,
         ],
         effects=[
             Inertia(

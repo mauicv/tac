@@ -3,8 +3,7 @@ from tac.core.sim import Simulator
 from tac.core.masses import Masses
 from tac.viz.renderer import Renderer
 from tac.effects.inertial import Inertia, Gravity
-from tac.constraints.builders import LengthBuilder, JointBuilder
-from tac.constraints.hard_floor import HardFloorConstraint
+from tac.constraints.builders import LengthBuilder, JointBuilder, FloorContactBuilder, FloorFrictionBuilder
 import jax.numpy as jnp
 import jax
 import math
@@ -51,13 +50,18 @@ def build_env():
     jb.add_constraint([2, 3, 1, 5], alpha, control=0)
     joints = jb.build(state)
 
-    hard_floor_constraint = HardFloorConstraint.create(points=[0, 1, 2, 3, 4, 5], floor_z=-1.0)
+    # hard floor (alpha = 0) with full stick (friction alpha = 0)
+    contact, grip = FloorContactBuilder(-1.0), FloorFrictionBuilder(-1.0)
+    for i in range(6):
+        contact.add_constraint([i], 0.0)
+        grip.add_constraint([i], 0.0)
+    floor = [*contact.build(state), *grip.build(state)]
 
     simulator = Simulator(
         constraints=[
             *joints,
             *lengths,
-            hard_floor_constraint
+            *floor,
         ],
         effects=[
             Inertia(jnp.arange(6), jnp.array([0.0])),

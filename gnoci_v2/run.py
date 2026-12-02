@@ -64,12 +64,16 @@ def describe_params(params):
               f"total {float(m.sum()):.4g}")
 
 
-def stiffen(params, factor: float):
-    """Scale every learnable compliance alpha by 1/factor (log space: subtract log factor)."""
-    def f(path, v):
-        is_alpha = path[-1].key == 'log_alpha'
-        return v - math.log(factor) if is_alpha else v
-    return jax.tree_util.tree_map_with_path(f, params)
+def stiffen(params, simulator, factor: float):
+    """Scale the actuators' compliance alpha by 1/factor (log space: subtract log factor).
+    `params['constraints']` lines up with `simulator.constraints`, which gives the names
+    (the floor's contact and friction alphas are learnable too, and left alone)."""
+    constraints = [
+        {k: v - math.log(factor) if (c.name == 'joint' and k == 'log_alpha') else v
+         for k, v in p.items()}
+        for c, p in zip(simulator.constraints, params['constraints'])
+    ]
+    return {**params, 'constraints': constraints}
 
 
 def control_at(model, t: float) -> jnp.ndarray:
@@ -90,7 +94,7 @@ if __name__ == "__main__":
     params = simulator.params()
     print("learnable params:")
     describe_params(params)
-    params = stiffen(params, ACTUATOR_STIFFNESS)
+    params = stiffen(params, simulator, ACTUATOR_STIFFNESS)
 
     state = step_fn(params, state)                            # compile
     print(f"{state.x_current.shape[1]} points, {len(model.constraints)} constraint sets, "

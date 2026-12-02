@@ -2,8 +2,8 @@ import pyvista as pv
 from tac.core.state import State
 from tac.core.sim import Simulator
 from tac.core.masses import Masses
-from tac.constraints.builders import PlanarBuilder, LengthBuilder, JointBuilder
-from tac.constraints.hard_floor import HardFloorConstraint
+from tac.constraints.builders import (PlanarBuilder, LengthBuilder, JointBuilder,
+                                     FloorContactBuilder, FloorFrictionBuilder)
 from tac.viz.renderer import Renderer
 from tac.effects.inertial import Inertia, Gravity
 import jax.numpy as jnp
@@ -136,14 +136,19 @@ def build_env():
         lb.add_constraint(cell, LENGTH_ALPHA)
     lengths = lb.build(state)
 
-    hard_floor_constraint = HardFloorConstraint.create(points=jnp.arange(33), floor_z=-0.0)
+    # hard floor (alpha = 0) with full stick (friction alpha = 0)
+    contact, grip = FloorContactBuilder(0.0), FloorFrictionBuilder(0.0)
+    for i in range(33):              # 0-31 robot, 32 a floor corner (it has gravity too)
+        contact.add_constraint([i], 0.0)
+        grip.add_constraint([i], 0.0)
+    floor = [*contact.build(state), *grip.build(state)]
 
     simulator = Simulator(
         constraints=[
             *lengths,
             *joints,
             *planars,
-            hard_floor_constraint,
+            *floor,
         ],
         effects=[
             Inertia(jnp.arange(33), jnp.array([0.0])),
