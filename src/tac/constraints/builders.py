@@ -5,8 +5,10 @@ import jax.numpy as jnp
 
 
 class ConstraintBuilder:
-    def __init__(self, C: Callable, rest=None, name: str = None, angular_wrap: bool = False):
+    def __init__(self, C: Callable, rest=None, name: str = None, angular_wrap: bool = False,
+                 learnable: bool = False):
         self.C = C
+        self.learnable = learnable   # built constraints' alpha, beta are parameters (needs both > 0)
         self.rest = rest
         self.name = name
         self.angular_wrap = angular_wrap
@@ -63,6 +65,7 @@ class ConstraintBuilder:
                 angular_wrap=self.angular_wrap,
                 control=cs['controls'],
                 beta=cs['betas'],
+                learnable=self.learnable,
             )
             constraints.append(constraint)
         return constraints

@@ -17,11 +17,19 @@ import numpy as np
 from tac.constraints.autograd import AutogradConstraint
 from tac.constraints.hard_floor import HardFloorConstraint
 from tac.constraints.builders import ConstraintBuilder, JointBuilder, LengthBuilder
+from tac.core.sim import Simulator
 from tac.core.state import State
 from tac.effects.inertial import Gravity, Inertia
 from tac.io.mjcf import RobotSpec
 from tac.model.geometry import OrientedBox, box_frame_corners, oriented_box, patch_corners
 from tac.constraints.measurement import GravityBuilder, MeasurementBuilder, imu_mount
+
+
+# Default servo model: compliant + damped, so it can be learned (log-space params need
+# both > 0). Values only look right in a gnoci rollout (inv_mass = 1 per point, not
+# physical masses), so they have no physical units yet.
+ACTUATOR_ALPHA = 1e-3
+ACTUATOR_BETA = 20.0
 
 
 @dataclass
@@ -50,13 +58,19 @@ class Model:
     observations: dict[str, int] = field(default_factory=dict)  # reading name -> observation column
     imu: Imu | None = None
 
+    def simulator(self, num_iter: int = 20, dt: float = 0.002) -> Simulator:
+        """A `Simulator` over this model's constraints, effects and measurements."""
+        return Simulator(self.constraints, self.effects, num_iter=num_iter, dt=dt,
+                         measurements=self.measurements)
+
 
 @dataclass
 class ModelBuilder:
     alpha: float = 0.0           # compliance of rigid-body lengths
-    actuator_alpha: float = 0.0  # compliance of actuated joint angles
+    actuator_alpha: float = ACTUATOR_ALPHA  # compliance of actuated joint angles
     beta: float = 0.0            # damping of rigid-body lengths (no effect while alpha = 0)
-    actuator_beta: float = 0.0   # damping of actuated joint angles (needs actuator_alpha > 0)
+    actuator_beta: float = ACTUATOR_BETA    # damping of actuated joint angles
+    learn_actuators: bool = True # actuator alpha, beta are parameters (need both > 0)
     min_half: float = 0.003      # minimum box half-extent (m)
 
     positions: list[np.ndarray] = field(default_factory=list)
@@ -77,6 +91,11 @@ class ModelBuilder:
     faces: list[list[int]] = field(default_factory=list)
     lengths: LengthBuilder = field(default_factory=LengthBuilder)
     angles: JointBuilder = field(default_factory=JointBuilder)   # rest=None: home angle
+
+    def __post_init__(self):
+        # the rigid scaffold is fixed; the actuators (servos) are what we learn
+        self.lengths.learnable = False
+        self.angles.learnable = self.learn_actuators
 
     # --- points -------------------------------------------------------------------------
 
@@ -275,7 +294,11 @@ class ModelBuilder:
             floor_z: float | None = None,
             gravity: tuple[float, float, float] = (0.0, 0.0, -9.81),
             friction: float = 0.0,
+            learn_friction: bool = False,
         ) -> Model:
+        """`learn_friction`: the drag is a parameter (in log space, so `friction` > 0)."""
+        if learn_friction and not friction > 0:
+            raise ValueError("learn_friction needs friction > 0 (learned in log space)")
         x = jnp.asarray(np.stack(self.positions), dtype=jnp.float32)          # (N, 3)
         w = jnp.asarray(self.inv_mass, dtype=jnp.float32)                    # (N,)
         state = State.create(
@@ -296,7 +319,7 @@ class ModelBuilder:
         measurements = [m for mb in self.measurement_builders for m in mb.build(state)]
         dynamic = jnp.asarray(np.flatnonzero(np.asarray(self.inv_mass) > 0), dtype=jnp.int32)
         effects = [
-            Inertia(dynamic, jnp.array([friction], dtype=jnp.float32)),
+            Inertia(dynamic, jnp.array([friction], dtype=jnp.float32), learnable=learn_friction),
             Gravity(dynamic, jnp.asarray(gravity, dtype=jnp.float32)),
         ]
         return Model(

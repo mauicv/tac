@@ -1,3 +1,4 @@
+from __future__ import annotations
 from tac.core.state import State
 from flax import struct
 import jax.numpy as jnp
@@ -5,12 +6,28 @@ import jax.numpy as jnp
 
 @struct.dataclass
 class Inertia:
+    """Verlet predict with linear drag `friction`. If `learnable`, the drag is a
+    learnable parameter, in log space (so it must be > 0)."""
+    PARAMS = ('friction',)
+
     points: jnp.ndarray
     friction: jnp.ndarray
+    learnable: bool = struct.field(pytree_node=False, default=False)
 
     def __post_init__(self):
         assert jnp.issubdtype(self.points.dtype, jnp.integer), "points must be int array"
         assert self.friction.shape == (1, ), "friction must be a scalar"
+
+    def params(self) -> dict:
+        """`{'log_friction': (1,)}` if learnable, else `{}`."""
+        if not self.learnable:
+            return {}
+        return {f'log_{n}': jnp.log(getattr(self, n)) for n in self.PARAMS}
+
+    def with_params(self, params: dict) -> Inertia:
+        if not self.learnable:
+            return self
+        return self.replace(**{n: jnp.exp(params[f'log_{n}']) for n in self.PARAMS})
 
     def apply(self, state: State, dt: float):
         idx = self.points

@@ -45,7 +45,8 @@ class MeasurementConstraint(AutogradConstraint):
         ) -> MeasurementConstraint:
         n = len(points)
         base = AutogradConstraint.create(
-            state, points, alpha, C, rest=jnp.zeros(n), name=name, angular_wrap=angular_wrap)
+            state, points, alpha, C, rest=jnp.zeros(n), name=name, angular_wrap=angular_wrap,
+            learnable=False)
         fields = {f.name: getattr(base, f.name) for f in dataclasses.fields(base)}
         return cls(**fields, obs_index=jnp.asarray(obs_index, dtype=jnp.int32))
 

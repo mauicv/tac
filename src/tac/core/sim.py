@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from tac.core.state import State
 from tac.constraints.autograd import AutogradConstraint
 from typing import List, Sequence, Union
@@ -17,12 +19,62 @@ class Simulator:
         """`measurements`: MeasurementConstraints. `step` ignores them (prediction /
         rollout); `estimate` applies them first in each solver iteration, then
         `constraints` (whose last entry should be contact, so contact stays last), so the
-        state follows the readings in `state.observation`."""
+        state follows the readings in `state.observation`.
+
+        Parameters: `params()` returns the learnable values as a pytree,
+            {'constraints': [dict per constraint], 'measurements': [...], 'effects': [...]}
+        (one dict per constraint object, i.e. per colour set, `{}` where it isn't learnable;
+        values in log space). `update(params)` returns a new simulator with them written
+        in; it never changes this one. To learn them, call `update` inside the
+        differentiated / jitted function:
+
+            loss = lambda p, s: objective(sim.update(p).step(s))
+            g = jax.grad(loss)(sim.params(), state)
+        """
         self.effects = effects
         self.constraints = constraints
         self.measurements = list(measurements)
         self.num_iter = num_iter
         self.dt = dt
+
+    # --- parameters ---------------------------------------------------------------------
+
+    def params(self) -> dict:
+        """The learnable parameters (a pytree), laid out as described in `__init__`."""
+        get = lambda objs: [o.params() if hasattr(o, 'params') else {} for o in objs]
+        return {
+            'constraints': get(self.constraints),
+            'measurements': get(self.measurements),
+            'effects': get(self.effects),
+        }
+
+    def update(self, params: dict) -> Simulator:
+        """A new simulator with `params` (laid out as `params()`) written into its
+        constraints and effects; this one is unchanged. Only rebuilds the (small) pytrees,
+        so it costs nothing extra under `jit`. Raises if `params` doesn't match this
+        simulator's layout (e.g. params saved from a differently built model)."""
+        def put(kind, objs, ps):
+            if len(ps) != len(objs):
+                raise ValueError(f"params[{kind!r}]: {len(ps)} entries for {len(objs)} objects")
+            out = []
+            for i, (o, p) in enumerate(zip(objs, ps)):
+                expected = o.params() if hasattr(o, 'params') else {}
+                shapes = lambda d: {k: jnp.shape(v) for k, v in d.items()}
+                if shapes(p) != shapes(expected):
+                    name = getattr(o, 'name', type(o).__name__)
+                    raise ValueError(f"params[{kind!r}][{i}] ({name}): got {shapes(p)}, "
+                                     f"expected {shapes(expected)}")
+                out.append(o.with_params(p) if p else o)
+            return out
+        return Simulator(
+            put('constraints', self.constraints, params['constraints']),
+            put('effects', self.effects, params['effects']),
+            num_iter=self.num_iter,
+            dt=self.dt,
+            measurements=put('measurements', self.measurements, params['measurements']),
+        )
+
+    # --- stepping -----------------------------------------------------------------------
 
     def constraint_step(
             self,

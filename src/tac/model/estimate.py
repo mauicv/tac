@@ -61,7 +61,10 @@ def match_state(model, observation: jnp.ndarray, state: State | None = None, num
     state = state.update_observation(observation)
     if model.imu is not None:
         state = _rotate_to_gravity(model, state)
-    rigid = [c for c in model.constraints if isinstance(c, AutogradConstraint)]   # no floor
+    # no floor; and no damping: this is a static solve, and damping (which resists
+    # x - x_previous) would hold the pose back where it started
+    rigid = [c.replace(beta=jnp.zeros_like(c.beta)) for c in model.constraints
+             if isinstance(c, AutogradConstraint)]
     sim = Simulator(rigid, [], num_iter=num_iter, dt=1.0, measurements=model.measurements)
     state = sim.constraint_step(state, measure=True)
     if on_floor and model.contacts:

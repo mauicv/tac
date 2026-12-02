@@ -1,13 +1,21 @@
-from tac.core.state import State
-from flax import struct
-import jax.numpy as jnp
-import jax
-from tac.core.state import State
+from __future__ import annotations
 from typing import Callable
+
+from flax import struct
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from tac.core.state import State
 
 
 @struct.dataclass
 class AutogradConstraint():
+    """XPBD constraint defined by a scalar measure `C(points)`. If `learnable`, its
+    compliance and damping (`PARAMS`) are learnable parameters, exposed in log space by
+    `params()` (so they stay positive) and written back by `with_params()`."""
+    PARAMS = ('alpha', 'beta')
+
     idx: jnp.ndarray
     alpha: jnp.ndarray       # (m,) compliance (inverse stiffness)
     beta: jnp.ndarray        # (m,) damping; acts only where alpha > 0 (gamma = alpha*beta/dt)
@@ -20,6 +28,7 @@ class AutogradConstraint():
     grad_C: Callable = struct.field(pytree_node=False)
     name: str = struct.field(pytree_node=False)
     angular_wrap: bool = struct.field(pytree_node=False)
+    learnable: bool = struct.field(pytree_node=False)    # alpha, beta are parameters (see params())
 
     @classmethod
     def create(
@@ -33,6 +42,7 @@ class AutogradConstraint():
             angular_wrap: bool = False,
             control: jnp.ndarray = None,
             beta: jnp.ndarray = None,
+            learnable: bool = False,
         ):
         N = state.x_current.shape[1]
         points = jnp.asarray(points, dtype=jnp.int32)
@@ -40,6 +50,9 @@ class AutogradConstraint():
         n, k = points.shape
         beta = jnp.zeros(n) if beta is None else beta
         beta = jnp.broadcast_to(jnp.asarray(beta, dtype=jnp.float32), (n,))
+        if learnable and not (np.all(np.asarray(alpha) > 0) and np.all(np.asarray(beta) > 0)):
+            raise ValueError(f"constraint {name}: learnable needs alpha > 0 and beta > 0 "
+                             "(they are learned in log space)")
         idx = points.reshape(-1)
         counts = jnp.bincount(idx, length=N)
         scale = (1.0 / counts[idx]).reshape(n, k, 1)
@@ -68,7 +81,20 @@ class AutogradConstraint():
             C=C,
             name=name,
             angular_wrap=angular_wrap,
+            learnable=learnable,
         )
+
+    def params(self) -> dict:
+        """Learnable parameters: `{'log_alpha': (m,), 'log_beta': (m,)}`, or `{}`."""
+        if not self.learnable:
+            return {}
+        return {f'log_{n}': jnp.log(getattr(self, n)) for n in self.PARAMS}
+
+    def with_params(self, params: dict) -> AutogradConstraint:
+        """A copy with `params` (laid out as `params()`) written in."""
+        if not self.learnable:
+            return self
+        return self.replace(**{n: jnp.exp(params[f'log_{n}']) for n in self.PARAMS})
 
     def target(self, state: State) -> jnp.ndarray:
         """(B, m) the value each constraint drives `C(x)` towards; `apply` solves
