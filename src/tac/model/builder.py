@@ -23,7 +23,8 @@ from tac.core.state import State
 from tac.effects.inertial import Gravity, Inertia
 from tac.io.mjcf import RobotSpec
 from tac.model.geometry import OrientedBox, box_frame_corners, oriented_box, patch_corners
-from tac.constraints.measurement import GravityBuilder, MeasurementBuilder, imu_mount
+from tac.constraints.measurement import (GravityBuilder, GyroBuilder, JointAngleBuilder,
+                                        JointVelocityBuilder, MeasurementBuilder, imu_mount)
 
 
 # Default servo model: compliant + damped, so it can be learned (log-space params need
@@ -48,6 +49,16 @@ class Imu:
     points: list[int]            # body corners [origin, +axis0, +axis1] the IMU frame is built from
     mount: np.ndarray            # (3, 3) row k = IMU axis k in that corner frame
     columns: tuple[int, int]     # observation columns of gravity x, y
+    gyro_columns: tuple[int, int, int]  # observation columns of gyro x, y, z
+    alpha: float = 0.0           # gravity compliance (the gyro is only read, never enforced)
+
+
+@dataclass
+class Encoder:
+    joint: str
+    points: list[int]            # [axis0, axis1, child arm, parent arm], as the actuator's
+    columns: tuple[int, int]     # observation columns of angle, velocity
+    alpha: float = 0.0           # angle compliance (the velocity is only read, never enforced)
 
 
 @dataclass
@@ -67,12 +78,18 @@ class Model:
     measurements: list = field(default_factory=list)        # MeasurementConstraints
     observations: dict[str, int] = field(default_factory=dict)  # reading name -> observation column
     imu: Imu | None = None
+    encoders: dict[str, Encoder] = field(default_factory=dict)  # joint name -> encoder
     masses: Masses | None = None # per-point masses
+    dt: float = 0.002            # sim step the rate measurements (gyro, joint velocity) assume
 
-    def simulator(self, num_iter: int = 20, dt: float = 0.002) -> Simulator:
-        """A `Simulator` over this model's constraints, effects, masses and measurements."""
+    def simulator(self, num_iter: int = 20, dt: float | None = None) -> Simulator:
+        """A `Simulator` over this model's constraints, effects, masses and measurements.
+        `dt` defaults to (and must match) the one the model was built with, since the
+        gyro and joint-velocity readings divide by it."""
+        if dt is not None and dt != self.dt:
+            raise ValueError(f"dt {dt} != the model's dt {self.dt}: pass dt to build() instead")
         return Simulator(self.constraints, self.effects, self.masses, num_iter=num_iter,
-                         dt=dt, measurements=self.measurements)
+                         dt=self.dt, measurements=self.measurements)
 
 
 @dataclass
@@ -95,8 +112,8 @@ class ModelBuilder:
     site_bodies: dict[str, str] = field(default_factory=dict)
     site_rots: dict[str, np.ndarray] = field(default_factory=dict)   # (3, 3) columns = axes
     imu: Imu | None = None
+    encoders: dict[str, Encoder] = field(default_factory=dict)
     observations: dict[str, int] = field(default_factory=dict)
-    measurement_builders: list[MeasurementBuilder] = field(default_factory=list)
     boxes: dict[str, OrientedBox] = field(default_factory=dict)
     lines: list[tuple[int, int]] = field(default_factory=list)
     faces: list[list[int]] = field(default_factory=list)
@@ -176,6 +193,14 @@ class ModelBuilder:
             return np.linalg.norm(r - (r @ n) * n)
         return max(self.bodies[body], key=dist)
 
+    def _hinge_points(self, joint: str) -> list[int]:
+        """[axis0, axis1, child arm, parent arm]: the points an angle about `joint` is
+        measured from (arms = each body's corner farthest from the axis)."""
+        axis_ids = self.joints[joint]
+        parent, child = self.joint_bodies[joint]
+        return [*axis_ids, self._farthest_corner(child, axis_ids),
+                self._farthest_corner(parent, axis_ids)]
+
     def add_actuator(self, name: str, joint: str) -> int:
         """Position actuator on a hinge; returns its control column.
 
@@ -189,12 +214,9 @@ class ModelBuilder:
             raise ValueError(f"actuator {name} already added")
         if joint not in self.joints:
             raise ValueError(f"actuator {name}: joint {joint} not added yet")
-        axis_ids = self.joints[joint]
-        parent, child = self.joint_bodies[joint]
-        arms = [self._farthest_corner(child, axis_ids), self._farthest_corner(parent, axis_ids)]
         column = len(self.actuators)
-        self.angles.add_constraint([*axis_ids, *arms], self.actuator_alpha, control=column,
-                                   beta=self.actuator_beta)
+        self.angles.add_constraint(self._hinge_points(joint), self.actuator_alpha,
+                                   control=column, beta=self.actuator_beta)
         self.actuators[name] = column
         return column
 
@@ -242,33 +264,62 @@ class ModelBuilder:
         return self.observations[name]
 
     def add_imu(self, site: str, alpha: float = 0.0) -> Imu:
-        """Gravity measurement at `site` (which needs an orientation): observation columns
-        `{site}_gravity_x`, `{site}_gravity_y`, one measurement constraint each. The IMU
-        frame is a fixed rotation of a Gram–Schmidt frame on 3 corners of the site's body.
-        `alpha` is the compliance (sensor trust; 0 = hard)."""
+        """IMU at `site` (which needs an orientation): observation columns
+        `{site}_gravity_x`, `{site}_gravity_y` (gravity direction) and `{site}_gyro_x/y/z`
+        (angular velocity, rad/s), one measurement constraint each. The IMU frame is a
+        fixed rotation of a Gram–Schmidt frame on 3 corners of the site's body. `alpha` is the
+        gravity compliance (sensor trust; 0 = hard); the gyro is only read (not `enforced`)."""
         if self.imu is not None:
             raise ValueError("only one IMU is supported")
         if site not in self.site_rots:
             raise ValueError(f"imu: site {site} not added, or added without an orientation")
         points = box_frame_corners(self.bodies[self.site_bodies[site]])
         mount = imu_mount(np.stack([self.positions[i] for i in points]), self.site_rots[site])
-        columns = []
-        for k in (0, 1):
-            name = f"{site}_gravity_{'xy'[k]}"
-            column = self._add_observation(name)
-            gb = GravityBuilder(mount, component=k, name=name)
-            gb.add_constraint(points, alpha, obs_index=column)
-            self.measurement_builders.append(gb)
-            columns.append(column)
-        self.imu = Imu(site=site, points=points, mount=mount, columns=tuple(columns))
+        columns = tuple(self._add_observation(f"{site}_gravity_{a}") for a in 'xy')
+        gyro_columns = tuple(self._add_observation(f"{site}_gyro_{a}") for a in 'xyz')
+        self.imu = Imu(site=site, points=points, mount=mount, columns=columns,
+                       gyro_columns=gyro_columns, alpha=alpha)
         return self.imu
+
+    def add_encoder(self, joint: str, alpha: float = 0.0) -> Encoder:
+        """Joint encoder on hinge `joint`: observation columns `{joint}_pos` (angle, rad,
+        0 at the build pose, MuJoCo sign) and `{joint}_vel` (rad/s), measured from the same
+        points as an actuator on it. `alpha` is the angle compliance; the velocity is only
+        read (not `enforced`)."""
+        if joint in self.encoders:
+            raise ValueError(f"encoder {joint} already added")
+        if joint not in self.joints:
+            raise ValueError(f"encoder {joint}: joint not added yet")
+        columns = (self._add_observation(f"{joint}_pos"), self._add_observation(f"{joint}_vel"))
+        self.encoders[joint] = Encoder(joint, self._hinge_points(joint), columns, alpha)
+        return self.encoders[joint]
+
+    def _measurement_builders(self, dt: float) -> list[MeasurementBuilder]:
+        builders = []
+        if self.imu is not None:
+            imu = self.imu
+            for k, column in enumerate(imu.columns):
+                gb = GravityBuilder(imu.mount, component=k, name=f"{imu.site}_gravity_{'xy'[k]}")
+                builders.append(gb.add_constraint(imu.points, imu.alpha, obs_index=column))
+            for k, column in enumerate(imu.gyro_columns):
+                gb = GyroBuilder(imu.mount, component=k, dt=dt, name=f"{imu.site}_gyro_{'xyz'[k]}")
+                builders.append(gb.add_constraint(imu.points, 0.0, obs_index=column))
+        if self.encoders:
+            angle, velocity = JointAngleBuilder(), JointVelocityBuilder(dt)
+            for e in self.encoders.values():
+                angle.add_constraint(e.points, e.alpha, obs_index=e.columns[0])
+                velocity.add_constraint(e.points, 0.0, obs_index=e.columns[1])
+            builders += [angle, velocity]
+        return builders
 
     @classmethod
     def from_spec(cls, spec: RobotSpec, contact_eps: float = 0.0015,
-                  imu_site: str | None = 'imu', **kwargs) -> ModelBuilder:
+                  imu_site: str | None = 'imu', encoders: bool = True,
+                  **kwargs) -> ModelBuilder:
         """Build from a loaded robot. Contacts: per body, the mesh vertices within
         `contact_eps` of the robot's lowest point (reduced to ≤4 corners). The IMU is the
-        site named `imu_site`, if the robot has one."""
+        site named `imu_site`, if the robot has one. `encoders`: an encoder (angle and
+        velocity) on every actuated joint."""
         builder = cls(**kwargs)
         for body in spec.bodies.values():
             builder.add_body(body.name, body.verts)
@@ -280,6 +331,9 @@ class ModelBuilder:
             builder.add_site(site.name, site.body, site.pos, site.rot)
         if imu_site in spec.sites:
             builder.add_imu(imu_site)
+        if encoders:
+            for a in spec.actuators:
+                builder.add_encoder(a.joint)
         z_min = min(b.verts[:, 2].min() for b in spec.bodies.values())
         for b in spec.bodies.values():
             patch = b.verts[b.verts[:, 2] < z_min + contact_eps]
@@ -310,6 +364,7 @@ class ModelBuilder:
             contact_beta: float = CONTACT_BETA,
             friction_alpha: float = FRICTION_ALPHA,
             learn_contact: bool = True,
+            dt: float = 0.002,
         ) -> Model:
         """`friction`: linear air drag on every point (`learn_friction`: a parameter, in
         log space, so `friction` > 0). Not the floor friction, which is `friction_alpha`.
@@ -319,7 +374,10 @@ class ModelBuilder:
         Floor, per contact point: `contact_alpha`, `contact_beta` are the compliance and
         damping of the push up out of the floor (0, 0 = hard); `friction_alpha` is the
         compliance of the sideways grip (0 = full stick). `learn_contact`: all three are
-        parameters (in log space, so all three > 0)."""
+        parameters (in log space, so all three > 0).
+
+        `dt`: the sim step the gyro and joint-velocity readings assume; the model's
+        `simulator()` uses it."""
         if learn_friction and not friction > 0:
             raise ValueError("learn_friction needs friction > 0 (learned in log space)")
         if learn_contact and not (contact_alpha > 0 and contact_beta > 0 and friction_alpha > 0):
@@ -347,7 +405,7 @@ class ModelBuilder:
                 contact.add_constraint([i], contact_alpha, beta=contact_beta)
                 grip.add_constraint([i], friction_alpha)
             constraints += [*contact.build(state), *grip.build(state)]     # last: contact, then friction
-        measurements = [m for mb in self.measurement_builders for m in mb.build(state)]
+        measurements = [m for mb in self._measurement_builders(dt) for m in mb.build(state)]
         dynamic = jnp.arange(len(self.positions), dtype=jnp.int32)          # no static points
         effects = [
             Inertia(dynamic, jnp.array([friction], dtype=jnp.float32), learnable=learn_friction),
@@ -369,5 +427,7 @@ class ModelBuilder:
             measurements=measurements,
             observations=dict(self.observations),
             imu=self.imu,
+            encoders=dict(self.encoders),
             masses=masses,
+            dt=dt,
         )

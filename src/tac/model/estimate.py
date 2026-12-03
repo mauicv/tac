@@ -50,8 +50,9 @@ def match_state(model, observation: jnp.ndarray, state: State | None = None, num
     observation in, rotate the robot to the measured gravity, relax the rigid + actuator +
     measurement constraints, then (`on_floor`) shift it vertically so its lowest contact
     point sits on the floor. Velocity is zero. x, y and yaw are kept from `state`
-    (unobservable). Joint angles still come from the actuator commands in `state.control`
-    until joint measurements exist (and converge slowly that way).
+    (unobservable). Readings that aren't `enforced` (gyro, joint velocity) don't act. With
+    encoders the joint angles come from them and the actuators are left out; without, from
+    the actuator commands in `state.control` (and converge slowly that way).
     """
     if state is None:
         B = observation.shape[0]
@@ -65,10 +66,11 @@ def match_state(model, observation: jnp.ndarray, state: State | None = None, num
         state = _rotate_to_gravity(model, state)
     # no floor; and no damping: this is a static solve, and damping (which resists
     # x - x_previous) would hold the pose back where it started
+    skip = FLOOR + (('joint',) if model.encoders else ())   # actuators would fight the encoders
     rigid = [c.replace(beta=jnp.zeros_like(c.beta)) for c in model.constraints
-             if isinstance(c, AutogradConstraint) and c.name not in FLOOR]
+             if isinstance(c, AutogradConstraint) and c.name not in skip]
     sim = Simulator(rigid, [], model.masses, num_iter=num_iter, dt=1.0,
-                    measurements=model.measurements)
+                    measurements=model.measurements)                  # only the enforced ones act
     state = sim.constraint_step(state, measure=True)
     if on_floor and model.contacts:
         ids = jnp.asarray([i for v in model.contacts.values() for i in v])

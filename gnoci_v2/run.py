@@ -31,13 +31,13 @@ ACTUATOR_STIFFNESS = 1.0       # >1 stiffer actuators (alpha / this), via the pa
 
 def build_env():
     spec = load_mjcf(MJCF)
-    model = ModelBuilder.from_spec(spec).build(total_mass=TOTAL_MASS)
+    model = ModelBuilder.from_spec(spec).build(total_mass=TOTAL_MASS, dt=DT)
 
     state = model.state
     lift = jnp.array([0.0, 0.0, DROP])
     state = state.replace(x_current=state.x_current + lift, x_previous=state.x_previous + lift)
 
-    simulator = model.simulator(num_iter=NUM_ITER, dt=DT)
+    simulator = model.simulator(num_iter=NUM_ITER)
 
     @jax.jit
     def step_fn(params, state):

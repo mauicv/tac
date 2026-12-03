@@ -125,6 +125,24 @@ class FloorFrictionBuilder(ConstraintBuilder):
                          param_names=('alpha',))
 
 
+def hinge_angle(points: jnp.ndarray) -> jnp.ndarray:
+    """(..., 4, 3) [axis0, axis1, armA, armB] -> (...) signed angle from armA to armB about
+    the axis (right-hand about axis1 - axis0), in (-pi, pi]."""
+    p0 = points[..., 0, :]                                              # axis origin
+    p1 = points[..., 1, :]                                              # axis end
+    a = points[..., 2, :]                                               # arm on body A
+    b = points[..., 3, :]                                               # arm on body B
+    axis = p1 - p0
+    axis = axis / (jnp.linalg.norm(axis, axis=-1, keepdims=True) + 1e-8)
+    ra = a - p0
+    rb = b - p0
+    ra = ra - (ra * axis).sum(-1, keepdims=True) * axis                 # perp to axis
+    rb = rb - (rb * axis).sum(-1, keepdims=True) * axis
+    x = (ra * rb).sum(-1)                                               # ~cos(theta)
+    y = (jnp.cross(ra, rb) * axis).sum(-1)                              # ~sin(theta), signed
+    return jnp.arctan2(y, x)
+
+
 class JointBuilder(ConstraintBuilder):
     # points: [axis0, axis1, armA, armB]; C is the signed hinge angle about the
     # axis. target=None holds the build-time angle (rigid hinge); pass a target
@@ -132,19 +150,7 @@ class JointBuilder(ConstraintBuilder):
     def __init__(self, target: float = None):
 
         def C(points: jnp.ndarray, points_prev: jnp.ndarray) -> jnp.ndarray:
-            p0 = points[..., 0, :]                                          # axis origin
-            p1 = points[..., 1, :]                                          # axis end
-            a = points[..., 2, :]                                           # arm on body A
-            b = points[..., 3, :]                                           # arm on body B
-            axis = p1 - p0
-            axis = axis / (jnp.linalg.norm(axis, axis=-1, keepdims=True) + 1e-8)
-            ra = a - p0
-            rb = b - p0
-            ra = ra - (ra * axis).sum(-1, keepdims=True) * axis             # perp to axis
-            rb = rb - (rb * axis).sum(-1, keepdims=True) * axis
-            x = (ra * rb).sum(-1)                                           # ~cos(theta)
-            y = (jnp.cross(ra, rb) * axis).sum(-1)                          # ~sin(theta), signed
-            return jnp.arctan2(y, x)                                        # (B, n)
+            return hinge_angle(points)                                      # (B, n)
 
         super().__init__(C, rest=target, name='joint', angular_wrap=True)
 

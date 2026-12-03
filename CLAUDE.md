@@ -94,7 +94,17 @@ from day one** as `(B, N, 3)`, and velocity is implicit (Verlet: `v = x_current 
   predicted reading. Enforced only by `Simulator.estimate`. `MeasurementBuilder.add_constraint(points, alpha, obs_index)`.
   `GravityBuilder(mount, component)`: IMU gravity x or y (z follows from |g| = 1 for tilts
   < 90°); IMU axes = fixed `mount` rotation of a Gram–Schmidt frame on 3 corners of the IMU's
-  body, so it only rotates that body and leaves yaw free.
+  body, so it only rotates that body and leaves yaw free. `GyroBuilder(mount, component, dt)`:
+  body rate in the IMU frame from the frame's turn between `x_prev` and `x`.
+  `JointAngleBuilder` (MuJoCo-sign angle, 0 at the build pose via `zero=True`: `rest` is
+  then a reading offset) and `JointVelocityBuilder(dt)` on an actuator's 4 hinge points.
+  `enforced` (per measurement, set by its builder): whether `estimate` pulls the state
+  towards it; `False` = only read by `observe`. **Principle: enforce the sensors the state is
+  derived from (joint angles, gravity; ToF to come), only read those derived from the state
+  (joint velocity from the joint angles; the gyro).** Velocity follows from successive
+  estimates. Enforcing a rate reading by moving `x` (x_prev is fixed) fights the pose
+  readings and the estimate diverges; doing it properly (e.g. a raw gyro/accelerometer
+  instead of the gravity vector) needs a mode that corrects the velocity (x_prev) instead.
 - `effects/inertial.py` — `Inertia` (Verlet predict: advances `x_previous`, carries velocity,
   applies linear drag) and `Gravity` (adds `g·dt²` to `x_current` only). **Inertia is the one
   effect that advances `x_previous`, and must run before Gravity** — Gravity deliberately does
@@ -104,17 +114,19 @@ from day one** as `(B, N, 3)`, and velocity is implicit (Verlet: `v = x_current 
 - `model/builder.py` — `ModelBuilder.from_spec(spec).build() -> Model`: a PCA box per body,
   hinge axis points, actuators, floor contacts (lowest mesh vertices) and sites. Box corners
   are only the rigid scaffold and may poke below the floor; only contact points collide.
-  `from_spec(imu_site='imu')` also calls `add_imu`, filling `model.measurements` (pass to
-  `Simulator(..., measurements=...)`), `model.observations` (reading name → observation
-  column) and `model.imu`; `model.floor_z` is stored. `build(total_mass=..., contact_alpha,
-  contact_beta, friction_alpha, learn_contact=True)`: the floor is a contact then a friction
+  `from_spec(imu_site='imu', encoders=True)` also calls `add_imu` (gravity x, y + gyro x, y, z)
+  and `add_encoder` per actuated joint (`{joint}_pos`, `{joint}_vel`), filling
+  `model.measurements`, `model.observations` (reading name → observation column),
+  `model.imu` and `model.encoders`; `model.floor_z` is stored. `build(total_mass=..., contact_alpha,
+  contact_beta, friction_alpha, learn_contact=True, dt=0.002)`: the floor is a contact then a friction
   constraint per contact point, last in `model.constraints`; actuators, floor and the mass
-  split are learnable by default. `model.simulator(num_iter, dt)` builds the `Simulator`.
+  split are learnable by default. `model.simulator(num_iter)` builds the `Simulator` with the model's `dt` (the rate readings
+  divide by it; a different `dt` is refused).
   Defaults are tuned at total_mass = 1 (no physical units).
 - `model/estimate.py` — `match_state(model, observation, state=None)`: a state at rest matching
   a reading (e.g. a dataset rollout's start): rigid pre-rotation to the measured gravity, then
-  the measurement + rigid constraints, then dropped onto the floor. Joint-angle and contact
-  measurements are still to do.
+  the (pose) measurement + rigid constraints (actuators left out when there are encoders),
+  then dropped onto the floor. Contact (ToF) measurements are still to do.
 - `viz/renderer.py` — `pyvista`-based interactive `Renderer(state, lines, faces)`.
 - `examples/` — `box.py`, `joint.py`, `length.py`, `gnoci.py` (open a pyvista
   window; need a display). `assets/box.gif` is a headless recording of the box rollout,

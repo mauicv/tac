@@ -51,7 +51,11 @@ class AutogradConstraint():
             beta: jnp.ndarray = None,
             learnable: bool = False,
             param_names: tuple = ('alpha', 'beta'),
+            **fields,
         ):
+        """Derives the solver fields (`idx`, `scale`, `rest`, `grad_C`, ...) and builds `cls`.
+        `**fields`: a subclass's own fields, passed straight to `cls(...)` (e.g.
+        `MeasurementConstraint`'s `obs_index`), so subclasses call `super().create(...)`."""
         N = state.x_current.shape[1]
         points = jnp.asarray(points, dtype=jnp.int32)
         alpha = jnp.asarray(alpha, dtype=jnp.float32)
@@ -97,6 +101,7 @@ class AutogradConstraint():
             angular_wrap=angular_wrap,
             learnable=learnable,
             param_names=param_names,
+            **fields,
         )
 
     def params(self) -> dict:

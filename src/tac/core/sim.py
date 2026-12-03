@@ -21,7 +21,8 @@ class Simulator:
         """`measurements`: MeasurementConstraints. `step` ignores them (prediction /
         rollout); `estimate` applies them first in each solver iteration, then
         `constraints` (whose last entry should be contact, so contact stays last), so the
-        state follows the readings in `state.observation`.
+        state follows the readings in `state.observation`. Measurements with
+        `enforced=False` (gyro, joint velocity) are only read (`observe`).
 
         `masses`: the per-point masses (the XPBD weights), a model parameter like the
         compliances; the `State` only carries positions, controls and observations.
@@ -99,7 +100,8 @@ class Simulator:
         `measure`), threading one Lagrange multiplier per constraint through the sweeps."""
         b = state.x_current.shape[0]
         inv_mass = self.masses.inv_mass()                                           # (N,)
-        ordered = [*self.measurements, *self.constraints] if measure else self.constraints
+        enforced = [m for m in self.measurements if m.enforced]                     # the rest are only read
+        ordered = [*enforced, *self.constraints] if measure else self.constraints
         lambdas = [jnp.zeros((b, *constraint.lambda_shape)) for constraint in ordered]
         for _ in range(self.num_iter):
             new_lambdas = []
@@ -130,7 +132,8 @@ class Simulator:
             state: State,
         ):
         """`step`, plus the measurement constraints pulling the state towards the readings
-        in `state.observation` (write them with `state.update_observation`)."""
+        in `state.observation` (write them with `state.update_observation`). Only the
+        `enforced` ones: the rest (gyro, joint velocity) are only read by `observe`."""
         state = self.effect_step(state=state)
         state = self.constraint_step(state=state, measure=True)
         return state
