@@ -124,15 +124,25 @@ from day one** as `(B, N, 3)`, and velocity is implicit (Verlet: `v = x_current 
   divide by it; a different `dt` is refused).
   Defaults are tuned at total_mass = 1 (no physical units).
 - `model/estimate.py` — `match_state(model, observation, state=None)`: a state at rest matching
-  a reading (e.g. a dataset rollout's start): rigid pre-rotation to the measured gravity, then
+  a reading (e.g. a dataset rollout's start): exact joint angles by rigidly rotating each
+  encoder joint's child subtree about its hinge (the measurement constraints alone converge
+  very slowly through the hard lengths), rigid pre-rotation to the measured gravity, then
   the (pose) measurement + rigid constraints (actuators left out when there are encoders),
   then dropped onto the floor. Contact (ToF) measurements are still to do.
-- `viz/renderer.py` — `pyvista`-based interactive `Renderer(state, lines, faces)`.
+- `viz/renderer.py` — `pyvista`-based `Renderer(state, lines, faces)` (interactive, or
+  `off_screen=True` + `image()`). Optional `meshes={name: (point_ids, verts, tris)}` (e.g.
+  `model.render_meshes()`: the STL triangles `load_mjcf` keeps per body as `Body.faces`)
+  move rigidly with their points (best fit, `rigid_fit`) from `mesh_state` (default `state`).
 - `examples/` — `box.py`, `joint.py`, `length.py`, `gnoci.py` (open a pyvista
   window; need a display). `assets/box.gif` is a headless recording of the box rollout,
   embedded in the README.
 - `gnoci_v2/` — the current robot: `desc/robot.xml` + meshes, `run.py` (tac rollout in a
-  pyvista window), `generate_rollouts.py` (MuJoCo ground-truth dataset).
+  pyvista window), `generate_rollouts.py` (MuJoCo ground-truth dataset), `match_rollout.py`
+  (one MuJoCo rollout vs `match_state` per reading, side-by-side video in `recordings/`) and
+  `estimate_rollout.py` (same, but tac starts from `match_state` and is rolled forward with
+  `Simulator.estimate`, actuator targets = measured joint angles) and `command_rollout.py`
+  (from `match_state`, then open loop: `Simulator.step` driven by the recorded commands, no
+  readings; the bare XPBD prior). All take `--speed` (video playback, 0.25 = 4x slower).
 
 ## Commands
 
@@ -154,8 +164,8 @@ uv sync --extra viz
 ```
 
 `gnoci_v2/generate_rollouts.py` rolls out the gnoci-v2 joystick env with random actions and
-saves only what the real robot can measure: gyro, gravity direction, joint angles and joint
-velocities (18 dims), with sensor noise and fixed latency (actuators 10 ms, IMU 6 ms). Nothing else is random:
+saves only what the real robot can measure: gyro, gravity direction, joint angles, joint
+velocities and foot ToF distances (20 dims), with sensor noise and fixed latency (actuators 10 ms, IMU 6 ms). Nothing else is random:
 every rollout starts at home and pushes are off. Only the sole spheres collide in
 that sim, so steps after a fall are invalid. Each rollout's `length` marks where they start.
 

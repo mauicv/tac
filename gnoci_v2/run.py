@@ -1,6 +1,7 @@
 """gnoci v2 loaded from its MJCF: PCA boxes per body, hinge axis points, actuators,
 foot contacts and sites, all built by ModelBuilder. Drops the robot from 2 cm, then
-drives a slow sinusoid on the hips and knees. Opens a pyvista window (needs a display).
+drives a slow sinusoid on the hips and knees. Opens a pyvista window (needs a display),
+drawing the robot's STL meshes moved rigidly with its (faint) boxes.
 
 Also illustrates the learnable-parameter pattern: `sim.params()` gives the learnable
 values (log space) as a pytree, and `sim.update(params)` returns a new simulator with
@@ -100,7 +101,10 @@ if __name__ == "__main__":
     print(f"{state.x_current.shape[1]} points, {len(model.constraints)} constraint sets, "
           f"startup {time.perf_counter() - start:.1f}s")
 
-    renderer = Renderer(state, lines=model.lines, faces=model.faces, camera_distance=0.7, opacity=0.4)
+    # the boxes faint, the STL meshes moving rigidly with them; `state` is already lifted
+    # and stepped, so the meshes are placed from the build pose (`model.state`)
+    renderer = Renderer(state, lines=model.lines, faces=model.faces, camera_distance=0.7, opacity=0.15,
+                        meshes=model.render_meshes(), mesh_state=model.state)
 
     t = 0.0
     for _ in range(2000):

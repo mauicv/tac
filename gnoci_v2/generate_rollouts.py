@@ -20,21 +20,25 @@ i.e. what the real robot measures:
   obs[..., 3:6]    gravity direction (IMU frame; [0, 0, -1] when upright)
   obs[..., 6:12]   joint angles - default_pose (rad)
   obs[..., 12:18]  joint velocities (rad/s)
+  obs[..., 18:20]  foot ToF distances (m; left, right): from each foot's ToF site along
+                   its ray to the floor, clipped to [0, tof_max_range]; out of range
+                   (incl. a ray pointing level or up) reads tof_max_range
 
 Joint order: left_hip_lat, left_hip, left_knee, right_hip_lat, right_hip, right_knee.
 The policy's command, phase and last-action inputs are left out (they're controller
 inputs, not measurements; the action sequence is stored separately). The real robot's
-recordings (gnoci-v2 control/record.py, `obs` (N, 31)) slice to the same 18 dims with
-OBS_SLICE below.
+recordings (gnoci-v2 control/record.py, `obs` (N, 31)) slice to the first 18 dims with
+OBS_SLICE below; they don't record the ToF readings yet.
 
 Saved arrays (`.npz`, float32):
-  obs      (E, T+1, 18)  noisy observations o_0 … o_T
+  obs      (E, T+1, 20)  noisy observations o_0 … o_T
   action   (E, T, 6)     random actions in [-1, 1]; motor target = default_pose + action_scale * a
   fallen   (E, T+1)      env termination condition (tilt > 60° or base < 0.15 m) at each step
   length   (E,)          valid observations per rollout: steps before the first fall (T+1 if none)
   sim_qpos, sim_qvel (E, T+1, 13 / 12)   only with --save-sim-state: noiseless MuJoCo state,
                                           for debugging, not available on the real robot
-plus metadata: dt, sim_dt, action_scale, default_pose, joint_names, obs_names, seed, …
+plus metadata: dt, sim_dt, action_scale, default_pose, joint_names, obs_names,
+tof_max_range, seed, …
 
 Usage:
   .venv/bin/python gnoci_v2/generate_rollouts.py --num-rollouts 1000 --steps 100
@@ -53,16 +57,62 @@ from mujoco_playground._src import mjx_env
 
 from gnoci_v2.sim_mj.joystick import GnociV2Joystick
 
-# Indices of the sensor readings in the 31-dim policy obs
-# [gyro 3 | gravity 3 | command 3 | joint_pos 6 | joint_vel 6 | last_act 6 | phase 4].
-OBS_SLICE = np.r_[0:6, 9:21]
+# Indices of the sensor readings in the 33-dim policy obs
+# [gyro 3 | gravity 3 | command 3 | joint_pos 6 | joint_vel 6 | last_act 6 | phase 4 | tof 2].
+OBS_SLICE = np.r_[0:6, 9:21, 31:33]
 JOINTS = ["left_hip_lat", "left_hip", "left_knee", "right_hip_lat", "right_hip", "right_knee"]
 OBS_NAMES = (
     [f"gyro_{a}" for a in "xyz"]
     + [f"gravity_{a}" for a in "xyz"]
     + [f"{j}_pos" for j in JOINTS]
     + [f"{j}_vel" for j in JOINTS]
+    + ["tof_left", "tof_right"]
 )
+
+
+SIM_DT_MS = 2.0  # the joystick env's sim_dt, checked in make_env
+
+
+def make_env(impl="jax", noise_level=1.0, action_latency_ms=10.0, imu_latency_ms=5.0) -> GnociV2Joystick:
+    """The joystick env with pushes off and fixed latencies, rounded to whole substeps."""
+    action_delay = int(action_latency_ms / SIM_DT_MS + 0.5)  # substeps, round half up
+    imu_delay = int(imu_latency_ms / SIM_DT_MS + 0.5)
+    env = GnociV2Joystick(
+        config_overrides={
+            "impl": impl,
+            "noise_config.level": noise_level,
+            "push_config.enable": False,
+            # Single-value ranges: the same delay in every episode.
+            "latency_config.action_delay_range": [action_delay, action_delay],
+            "latency_config.imu_delay_range": [imu_delay, imu_delay],
+        }
+    )
+    assert abs(env.sim_dt * 1000 - SIM_DT_MS) < 1e-6, env.sim_dt
+    assert env.observation_size["state"] == (33,), env.observation_size  # OBS_SLICE layout
+    return env
+
+
+def reset_home(env, rng):
+    """env.reset, but from the home keyframe at rest (the env randomises x/y, yaw,
+    joint angles and base velocity). The latency buffers are refilled from the home
+    state, as env.reset does from its start state."""
+    state = env.reset(rng)
+    data = mjx_env.make_data(
+        env.mj_model,
+        qpos=env._init_q,
+        qvel=jp.zeros(env.mjx_model.nv),
+        ctrl=env._default_pose,
+        impl=env.mjx_model.impl.value,
+        naconmax=env._config.naconmax,
+        njmax=env._config.njmax,
+    )
+    data = mjx.forward(env.mjx_model, data)
+    contact = jp.any(data.sensordata[env._feet_floor_found_adr] > 0, axis=-1)
+    info = dict(state.info)
+    info["target_history"] = jp.tile(data.ctrl, (env._target_history_len, 1))
+    info["imu_history"] = jp.tile(env._imu_reading(data), (env._max_imu_delay + 1, 1))
+    obs = env._get_obs(data, info, contact)  # resamples the sensor noise
+    return state.replace(data=data, obs=obs, info=info)
 
 
 def main() -> None:
@@ -79,45 +129,12 @@ def main() -> None:
     parser.add_argument("--out", type=pathlib.Path, default=pathlib.Path(__file__).parent / "dataset" / "gnoci_v2_rollouts.npz")
     args = parser.parse_args()
 
-    sim_dt_ms = 2.0  # the joystick env's sim_dt, checked below
-    action_delay = int(args.action_latency_ms / sim_dt_ms + 0.5)  # substeps, round half up
-    imu_delay = int(args.imu_latency_ms / sim_dt_ms + 0.5)
-    env = GnociV2Joystick(
-        config_overrides={
-            "impl": args.impl,
-            "noise_config.level": args.noise_level,
-            "push_config.enable": False,
-            # Single-value ranges: the same delay in every episode.
-            "latency_config.action_delay_range": [action_delay, action_delay],
-            "latency_config.imu_delay_range": [imu_delay, imu_delay],
-        }
-    )
-    assert abs(env.sim_dt * 1000 - sim_dt_ms) < 1e-6, env.sim_dt
-    print(f"latency: actuators {action_delay * sim_dt_ms:g} ms, IMU {imu_delay * sim_dt_ms:g} ms")
+    env = make_env(args.impl, args.noise_level, args.action_latency_ms, args.imu_latency_ms)
+    action_delay = env._config.latency_config.action_delay_range[0]
+    imu_delay = env._config.latency_config.imu_delay_range[0]
+    print(f"latency: actuators {action_delay * SIM_DT_MS:g} ms, IMU {imu_delay * SIM_DT_MS:g} ms")
     B, T, nu = args.num_envs, args.steps, env.action_size
     obs_slice = jp.asarray(OBS_SLICE)
-
-    def reset_home(rng):
-        """env.reset, but from the home keyframe at rest (the env randomises x/y, yaw,
-        joint angles and base velocity). The latency buffers are refilled from the home
-        state, as env.reset does from its start state."""
-        state = env.reset(rng)
-        data = mjx_env.make_data(
-            env.mj_model,
-            qpos=env._init_q,
-            qvel=jp.zeros(env.mjx_model.nv),
-            ctrl=env._default_pose,
-            impl=env.mjx_model.impl.value,
-            naconmax=env._config.naconmax,
-            njmax=env._config.njmax,
-        )
-        data = mjx.forward(env.mjx_model, data)
-        contact = jp.any(data.sensordata[env._feet_floor_found_adr] > 0, axis=-1)
-        info = dict(state.info)
-        info["target_history"] = jp.tile(data.ctrl, (env._target_history_len, 1))
-        info["imu_history"] = jp.tile(env._imu_reading(data), (env._max_imu_delay + 1, 1))
-        obs = env._get_obs(data, info, contact)  # resamples the sensor noise
-        return state.replace(data=data, obs=obs, info=info)
 
     def record(state):
         rec = {"obs": state.obs["state"][..., obs_slice], "fallen": state.done > 0}
@@ -136,7 +153,7 @@ def main() -> None:
     @jax.jit
     def rollout(rng):
         rng, reset_rng = jax.random.split(rng)
-        state = jax.vmap(reset_home)(jax.random.split(reset_rng, B))
+        state = jax.vmap(lambda r: reset_home(env, r))(jax.random.split(reset_rng, B))
         _, steps = jax.lax.scan(control_step, (state, rng), None, length=T)
         first = record(state)
         # (T, B, …) -> (B, T, …), with o_0 prepended to the per-state arrays.
@@ -168,8 +185,9 @@ def main() -> None:
         "joint_names": np.array(JOINTS),
         "obs_names": np.array(OBS_NAMES),
         "noise_level": np.float32(args.noise_level),
-        "action_latency_ms": np.float32(action_delay * sim_dt_ms),
-        "imu_latency_ms": np.float32(imu_delay * sim_dt_ms),
+        "tof_max_range": np.float32(env._config.tof_max_range),
+        "action_latency_ms": np.float32(action_delay * SIM_DT_MS),
+        "imu_latency_ms": np.float32(imu_delay * SIM_DT_MS),
         "seed": np.int64(args.seed),
     }
 

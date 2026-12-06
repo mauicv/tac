@@ -24,6 +24,8 @@ class Body:
     parent: str | None                 # parent component, None for the root
     verts: np.ndarray                  # (V, 3) unique mesh vertices, world frame
     meshes: list[str] = field(default_factory=list)
+    faces: np.ndarray = field(default_factory=lambda: np.zeros((0, 3), np.int64))
+                                       # (F, 3) triangles, indices into verts (for rendering)
 
 
 @dataclass
@@ -127,13 +129,19 @@ def _local(el: ET.Element) -> tuple[np.ndarray, np.ndarray]:
 
 def load_stl(path: str | Path) -> np.ndarray:
     """Binary STL -> (V, 3) unique vertices in the file's frame."""
+    return load_stl_mesh(path)[0]
+
+
+def load_stl_mesh(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
+    """Binary STL -> (V, 3) unique vertices and (F, 3) triangles indexing them, file frame."""
     data = Path(path).read_bytes()
     n = struct.unpack('<I', data[80:84])[0]
     if len(data) != 84 + 50 * n:
         raise ValueError(f"{path}: not a binary STL (ASCII STL is not supported)")
     tri = np.dtype([('normal', '<f4', 3), ('v', '<f4', (3, 3)), ('attr', '<u2')])
     v = np.frombuffer(data, dtype=tri, count=n, offset=84)['v'].reshape(-1, 3)
-    return np.unique(v.astype(np.float64), axis=0)
+    verts, inverse = np.unique(v.astype(np.float64), axis=0, return_inverse=True)
+    return verts, inverse.reshape(-1, 3)
 
 
 # --- loader -----------------------------------------------------------------------------
@@ -153,7 +161,7 @@ def load_mjcf(path: str | Path) -> RobotSpec:
     for m in root.iter('mesh'):
         name = m.get('name', Path(m.get('file')).stem)
         mesh_files[name] = meshdir / m.get('file')
-    stl_cache: dict[str, np.ndarray] = {}
+    stl_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
 
     bodies: dict[str, Body] = {}
     joints: dict[str, Joint] = {}
@@ -201,10 +209,13 @@ def load_mjcf(path: str | Path) -> RobotSpec:
                 raise ValueError(f"body {name}: only mesh geoms are supported")
             mesh = g.get('mesh')
             if mesh not in stl_cache:
-                stl_cache[mesh] = load_stl(mesh_files[mesh])
+                stl_cache[mesh] = load_stl_mesh(mesh_files[mesh])
             gp, gr = _local(g)
-            v = stl_cache[mesh] @ (R @ gr).T + (P + R @ gp)       # (V, 3) world
-            bodies[comp].verts = np.concatenate([bodies[comp].verts, v])
+            mv, mf = stl_cache[mesh]
+            v = mv @ (R @ gr).T + (P + R @ gp)                     # (V, 3) world
+            body = bodies[comp]
+            body.faces = np.concatenate([body.faces, mf + len(body.verts)])
+            body.verts = np.concatenate([body.verts, v])
             bodies[comp].meshes.append(mesh)
 
         for s in el.findall('site'):

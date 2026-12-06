@@ -206,3 +206,19 @@ minutes).
 - Do the servos report joint velocity, or only position? Is their latency known?
 - IMU mounting and axis conventions (sets `R_mount`).
 - Sensor rates and timestamps (sync between IMU, encoders, switches).
+
+## Later: the estimator as a privileged-state source for a deployed policy
+
+(Idea, not scheduled.) PPO on gnoci could be trained with the sim's full privileged state
+(base linear velocity, root height, foot contact and velocity, true gravity / gyro, actuator
+force), and on the robot `estimate` run alongside the policy to fill in what it can't sense:
+each privileged value is a non-`enforced` reading of the estimated state.
+
+- Distribution shift: a policy trained on true values relies on their precision. Train the
+  actor on tac's estimates (tac is JAX, so it can run in the PPO loop on the simulated noisy
+  sensors) and give the critic the true values (asymmetric actor-critic).
+- Observable from an estimate: root height, foot contact / velocity (better with ToF), base
+  linear velocity only partly (leg kinematics + IMU; drifts). Not: absolute x, y, yaw. IMU
+  bias / tilt, friction, masses only as learned parameters.
+- Check then: `estimate` in real time on the robot's computer (10 steps × `num_iter` sweeps
+  per 20 ms control step), and its lag.

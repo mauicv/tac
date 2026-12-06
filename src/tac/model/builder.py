@@ -81,6 +81,16 @@ class Model:
     encoders: dict[str, Encoder] = field(default_factory=dict)  # joint name -> encoder
     masses: Masses | None = None # per-point masses
     dt: float = 0.002            # sim step the rate measurements (gyro, joint velocity) assume
+    joint_bodies: dict[str, tuple[str, str]] = field(default_factory=dict)  # joint -> (parent, child)
+    site_bodies: dict[str, str] = field(default_factory=dict)  # site name -> body it is fixed to
+    meshes: dict[str, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
+                                 # body -> (V, 3) vertices at `state`'s pose, (F, 3) triangles; render only
+
+    def render_meshes(self) -> dict[str, tuple[list[int], np.ndarray, np.ndarray]]:
+        """`Renderer(..., meshes=...)` input: body -> (its 8 box corner ids, mesh vertices
+        at the build pose, triangles), so each mesh follows its body's corners. Pass
+        `mesh_state=model.state` to the Renderer if its `state` is not at the build pose."""
+        return {b: (self.bodies[b], v, f) for b, (v, f) in self.meshes.items()}
 
     def simulator(self, num_iter: int = 20, dt: float | None = None) -> Simulator:
         """A `Simulator` over this model's constraints, effects, masses and measurements.
@@ -110,6 +120,7 @@ class ModelBuilder:
     contacts: dict[str, list[int]] = field(default_factory=dict)
     sites: dict[str, int] = field(default_factory=dict)
     site_bodies: dict[str, str] = field(default_factory=dict)
+    meshes: dict[str, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)  # body -> (verts, faces)
     site_rots: dict[str, np.ndarray] = field(default_factory=dict)   # (3, 3) columns = axes
     imu: Imu | None = None
     encoders: dict[str, Encoder] = field(default_factory=dict)
@@ -323,6 +334,8 @@ class ModelBuilder:
         builder = cls(**kwargs)
         for body in spec.bodies.values():
             builder.add_body(body.name, body.verts)
+            if len(body.faces):
+                builder.meshes[body.name] = (body.verts, body.faces)
         for j in spec.joints.values():
             builder.add_hinge(j.name, j.parent, j.child, j.anchor, j.axis)
         for a in spec.actuators:
@@ -430,4 +443,7 @@ class ModelBuilder:
             encoders=dict(self.encoders),
             masses=masses,
             dt=dt,
+            joint_bodies=dict(self.joint_bodies),
+            site_bodies=dict(self.site_bodies),
+            meshes=dict(self.meshes),
         )

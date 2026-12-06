@@ -5,6 +5,7 @@ from tac.constraints.autograd import AutogradConstraint
 from typing import List, Sequence, Union
 from tac.effects.inertial import Inertia, Gravity
 from tac.core.masses import Masses
+import jax
 import jax.numpy as jnp
 
 
@@ -103,12 +104,18 @@ class Simulator:
         enforced = [m for m in self.measurements if m.enforced]                     # the rest are only read
         ordered = [*enforced, *self.constraints] if measure else self.constraints
         lambdas = [jnp.zeros((b, *constraint.lambda_shape)) for constraint in ordered]
-        for _ in range(self.num_iter):
+
+        def sweep(_, carry):
+            state, lambdas = carry
             new_lambdas = []
             for lambda_val, constraint in zip(lambdas, ordered):
                 state, lambda_val = constraint.apply(state, lambda_val, self.dt, inv_mass=inv_mass)
                 new_lambdas.append(lambda_val)
-            lambdas = new_lambdas
+            return state, new_lambdas
+
+        # A loop, not an unrolled Python for: under jit the graph (and XLA's compile time
+        # and memory) would otherwise grow with num_iter; num_iter = 400 ran out of RAM.
+        state, _ = jax.lax.fori_loop(0, self.num_iter, sweep, (state, lambdas))
         return state
 
     def effect_step(

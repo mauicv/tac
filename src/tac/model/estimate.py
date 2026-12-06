@@ -4,11 +4,64 @@ from __future__ import annotations
 import jax.numpy as jnp
 
 from tac.constraints.autograd import AutogradConstraint
-from tac.constraints.measurement import DOWN, imu_axes
+from tac.constraints.builders import hinge_angle
+from tac.constraints.measurement import DOWN, imu_axes, wrap_angle
 from tac.core.sim import Simulator
 from tac.core.state import State
 
 FLOOR = ('floor_contact', 'floor_friction')     # constraint names left out of the static solve
+
+
+def _subtree_points(model, body: str) -> list[int]:
+    """Point ids that move with `body` and every body below it in the joint tree: box
+    corners, contacts, sites, and the axis points of the joints below (they sit on their
+    parent body)."""
+    children = {}
+    for joint, (parent, child) in model.joint_bodies.items():
+        children.setdefault(parent, []).append((joint, child))
+    ids, stack = [], [body]
+    while stack:
+        b = stack.pop()
+        ids += model.bodies[b] + model.contacts.get(b, [])
+        ids += [model.sites[s] for s, sb in model.site_bodies.items() if sb == b]
+        for joint, child in children.get(b, []):
+            ids += list(model.joints[joint])
+            stack.append(child)
+    return sorted(set(ids))
+
+
+def _rotate(x: jnp.ndarray, mask: jnp.ndarray, origin: jnp.ndarray, axis: jnp.ndarray,
+            angle: jnp.ndarray) -> jnp.ndarray:
+    """Rotate the points of x (B, N, 3) where mask (N,) by angle (B,) about the line through
+    origin (B, 3) along the unit axis (B, 3), right-handed (Rodrigues)."""
+    k, o = axis[:, None], origin[:, None]                                      # (B, 1, 3)
+    c, s = jnp.cos(angle)[:, None, None], jnp.sin(angle)[:, None, None]       # (B, 1, 1)
+    v = x - o
+    v = v * c + jnp.cross(k, v) * s + k * (k * v).sum(-1, keepdims=True) * (1 - c)
+    return jnp.where(mask[None, :, None], o + v, x)
+
+
+def _set_joint_angles(model, state: State) -> State:
+    """Set each encoder joint to its measured angle exactly, by rigidly rotating the
+    child's subtree about the hinge axis (forward kinematics on the points).
+
+    The joint-angle measurement constraints alone get there only slowly: each pulls just
+    the 4 hinge points and the hard box lengths pass that on one sweep at a time (hips
+    still ~0.1 rad off after 400 sweeps). Rotating a whole subtree changes no other
+    joint's angle, so the order of the joints doesn't matter. Angles are relative to the
+    build pose (as `JointAngleBuilder` reads them) and right-handed about +axis."""
+    x = state.x_current                                                        # (B, N, 3)
+    home = model.state.x_current[:1]                                           # (1, N, 3)
+    n = x.shape[1]
+    for joint, enc in model.encoders.items():
+        pts = jnp.asarray(enc.points)
+        q = -hinge_angle(x[:, pts]) + hinge_angle(home[:, pts])                # (B,) reading now
+        delta = wrap_angle(state.observation[:, enc.columns[0]] - q)          # (B,)
+        a0, a1 = x[:, enc.points[0]], x[:, enc.points[1]]                      # (B, 3)
+        axis = (a1 - a0) / jnp.linalg.norm(a1 - a0, axis=-1, keepdims=True)
+        mask = jnp.zeros(n, bool).at[jnp.asarray(_subtree_points(model, model.joint_bodies[joint][1]))].set(True)
+        x = _rotate(x, mask, a0, axis, delta)
+    return state.replace(x_current=x)
 
 
 def _rotate_to_gravity(model, state: State) -> State:
@@ -62,6 +115,8 @@ def match_state(model, observation: jnp.ndarray, state: State | None = None, num
                              ('x_current', 'x_previous', 'control',
                               'observation')})
     state = state.update_observation(observation)
+    if model.encoders:
+        state = _set_joint_angles(model, state)     # before gravity: that rotates the whole robot
     if model.imu is not None:
         state = _rotate_to_gravity(model, state)
     # no floor; and no damping: this is a static solve, and damping (which resists

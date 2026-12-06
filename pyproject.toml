@@ -27,6 +27,8 @@ gnoci-v2 = { path = "../gnoci/gnoci-v2" }
 [dependency-groups]
 dev = [
     "gnoci-v2",
+    "imageio>=2.38.2",
+    "imageio-ffmpeg>=0.8.2",
     "mujoco>=3.17.0",
     "playground==0.2.0",
     "pytest>=9.2.0",
