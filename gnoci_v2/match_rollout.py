@@ -22,7 +22,7 @@ Outputs (in --out-dir, named by seed):
   rollout_seed{S}.npz   obs (T+1, 20), action (T, 6), fallen (T+1,), length, sim_qpos
                         (T+1, 19), sim_frames (T+1, H, W, 3) uint8, tac_x (T+1, N, 3)
                         (matched tac points), obs_names, dt
-  rollout_seed{S}.mp4   side-by-side video, at --speed x real time (default 1: 50 fps)
+  rollout_seed{S}.mp4   side-by-side video, at --speed x real time (default 0.5: 25 fps)
 
 Usage:
   .venv/bin/python gnoci_v2/match_rollout.py --steps 150 --seed 0
@@ -44,7 +44,7 @@ from PIL import Image, ImageDraw
 from generate_rollouts import JOINTS, OBS_NAMES, OBS_SLICE, make_env, reset_home
 from tac.io import load_mjcf
 from tac.model.builder import ModelBuilder
-from tac.model.estimate import match_state
+from tac.model.estimate import match_state, upright
 from tac.viz.renderer import Renderer, rigid_fit
 
 MJCF = pathlib.Path(__file__).parent / "desc" / "robot.xml"
@@ -116,17 +116,22 @@ def tac_observation(model, obs: np.ndarray, default_pose: np.ndarray) -> jp.ndar
     """Dataset readings (T+1, 20) -> tac's observation layout (T+1, n_obs).
 
     Dataset joint angles are relative to the sim's default pose; tac's are 0 at its build
-    pose (the MJCF's qpos0, all zeros): add the default pose back. gravity_z and the ToF
-    readings have no tac column (yet) and are dropped."""
+    pose (the MJCF's qpos0, all zeros): add the default pose back. gravity z is only read
+    (it tells upright from upside down: `upright`); the foot ToF readings go to the
+    model's ToF sensors, if it has them."""
     col = {n: i for i, n in enumerate(OBS_NAMES)}
     out = np.zeros((obs.shape[0], len(model.observations)), np.float32)
     for a in "xyz":
         out[:, model.observations[f"imu_gyro_{a}"]] = obs[:, col[f"gyro_{a}"]]
-    for a in "xy":
-        out[:, model.observations[f"imu_gravity_{a}"]] = obs[:, col[f"gravity_{a}"]]
+    for a in "xyz":
+        if f"imu_gravity_{a}" in model.observations:
+            out[:, model.observations[f"imu_gravity_{a}"]] = obs[:, col[f"gravity_{a}"]]
     for k, j in enumerate(JOINTS):
         out[:, model.observations[f"{j}_pos"]] = obs[:, col[f"{j}_pos"]] + default_pose[k]
         out[:, model.observations[f"{j}_vel"]] = obs[:, col[f"{j}_vel"]]
+    for site, name in (("l_tof", "tof_left"), ("r_tof", "tof_right")):
+        if site in model.observations:
+            out[:, model.observations[site]] = obs[:, col[name]]
     return jp.asarray(out)
 
 
@@ -167,16 +172,19 @@ def render_tac(model, x: np.ndarray, width: int, height: int) -> np.ndarray:
 
 
 def write_video(path, sim_frames, tac_frames, length: int, dt: float, tac_label: str,
-                speed: float = 1.0) -> None:
+                speed: float = 1.0, valid: np.ndarray | None = None) -> None:
     """Side-by-side MuJoCo | tac video, one frame per control step, played at `speed` x
     real time (0.25 = 4x slower). Below 1 the frame rate drops (to 50 * speed fps); the
-    time stamps in the frames stay sim time."""
+    time stamps in the frames stay sim time. `valid` (T+1,) bool: frames whose reading
+    tac can't use (`upright` False) are marked on the tac side."""
     if speed <= 0:
         raise ValueError(f"speed must be > 0, got {speed}")
     with imageio.get_writer(path, fps=speed / dt, codec="libx264", quality=8, macro_block_size=1) as w:
         for t, (a, b) in enumerate(zip(sim_frames, tac_frames)):
             tag = f"t = {t * dt:5.2f} s" + ("   FALLEN" if t >= length else "")
-            w.append_data(np.hstack([label(a, f"MuJoCo   {tag}"), label(b, tac_label)]))
+            bad = valid is not None and not valid[t]
+            w.append_data(np.hstack([label(a, f"MuJoCo   {tag}"),
+                                     label(b, tac_label + ("   INVALID: tilt > 60°" if bad else ""))]))
 
 
 def label(frame: np.ndarray, text: str) -> np.ndarray:
@@ -193,8 +201,8 @@ def main() -> None:
                         help="Random actions are uniform in [-amplitude, amplitude] (dataset: 1).")
     parser.add_argument("--noise-level", type=float, default=1.0, help="Scales the env's sensor noise; 0 = clean.")
     parser.add_argument("--num-iter", type=int, default=20, help="match_state constraint sweeps.")
-    parser.add_argument("--speed", type=float, default=1.0,
-                        help="Video playback speed relative to real time (0.25 = 4x slower).")
+    parser.add_argument("--speed", type=float, default=0.5,
+                        help="Video playback speed relative to real time (default 0.5 = 2x slower).")
     parser.add_argument("--width", type=int, default=640)
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path(__file__).parent / "recordings")
@@ -218,12 +226,16 @@ def main() -> None:
     tac_x = np.asarray(states.x_current)  # (T+1, N, 3)
     # How well the matched states reproduce the enforced readings (gravity x/y, joint angles).
     pred = np.asarray(model.simulator(num_iter=1).observe(states))
-    names = [n for n in model.observations if "gravity" in n or n.endswith("_pos")]
-    cols = [model.observations[n] for n in names]
-    err = np.abs(pred[:L, cols] - np.asarray(obs)[:L, cols])
+    err = lambda names: np.abs(pred[:L, [model.observations[n] for n in names]]
+                               - np.asarray(obs)[:L, [model.observations[n] for n in names]])
+    ok = np.asarray(upright(model, obs))
+    print(f"   readings tilted > 60° (not valid for tac): {(~ok).sum()} of {len(ok)}"
+          + (f", first at step {int(np.argmin(ok))}" if not ok.all() else ""))
     print(f"b) match_state: {tac_x.shape[0]} states  ({time.time() - t0:.1f} s); "
-          f"max |reading error| before the fall: gravity {err[:, :2].max():.2e}, "
-          f"joint angles {err[:, 2:].max():.2e} rad")
+          f"max |reading error| before the fall: gravity "
+          f"{err([f'imu_gravity_{a}' for a in 'xy']).max():.2e}, joint angles "
+          f"{err([f'{j}_pos' for j in JOINTS]).max():.2e} rad"
+          + (f", ToF {err(list(model.tofs)).max() * 1000:.1f} mm" if model.tofs else ""))
 
     t0 = time.time()
     tac_frames = render_tac(model, tac_x, args.width, args.height)
@@ -233,7 +245,8 @@ def main() -> None:
     stem = args.out_dir / f"rollout_seed{args.seed}"
     dt = float(env.dt)
     video = stem.with_suffix(".mp4")
-    write_video(video, sim_frames, tac_frames, L, dt, "tac  match_state", args.speed)
+    valid = np.asarray(upright(model, obs))
+    write_video(video, sim_frames, tac_frames, L, dt, "tac  match_state", args.speed, valid)
     np.savez_compressed(
         stem.with_suffix(".npz"),
         obs=roll["obs"].astype(np.float32), action=roll["action"].astype(np.float32),

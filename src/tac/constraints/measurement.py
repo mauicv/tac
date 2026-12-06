@@ -34,6 +34,8 @@ DOWN = jnp.array([0.0, 0.0, -1.0])
 class MeasurementConstraint(AutogradConstraint):
     obs_index: jnp.ndarray       # (m,) int32 column of state.observation per constraint
     enforced: bool = struct.field(pytree_node=False, default=True)  # False: only read (`observe`), never pulled towards
+    low: float | None = struct.field(pytree_node=False, default=None)   # sensor saturates here (see `target`)
+    high: float | None = struct.field(pytree_node=False, default=None)
 
     @classmethod
     def create(
@@ -47,24 +49,51 @@ class MeasurementConstraint(AutogradConstraint):
             angular_wrap: bool = False,
             zero: bool = False,
             enforced: bool = True,
+            low: float | None = None,
+            high: float | None = None,
         ) -> MeasurementConstraint:
         """`zero`: readings are relative to the build-time state (`rest` = C there);
-        otherwise `rest` = 0."""
+        otherwise `rest` = 0. `low`, `high`: the sensor's range (None = unbounded)."""
         return super().create(
             state, points, alpha, C, rest=None if zero else jnp.zeros(len(points)), name=name,
             angular_wrap=angular_wrap, learnable=False,
-            obs_index=jnp.asarray(obs_index, dtype=jnp.int32), enforced=enforced)
+            obs_index=jnp.asarray(obs_index, dtype=jnp.int32), enforced=enforced,
+            low=low, high=high)
 
-    def read(self, state: State) -> jnp.ndarray:
-        """(B, m) the readings this state predicts."""
+    def _C(self, state: State) -> jnp.ndarray:
+        """(B, m) the raw measure C(x, x_prev) at `state`."""
         x = state._get_x(self.idx)                                                  # (B, m, k, 3)
         x_prev = state.x_previous[:, self.idx.reshape(-1)].reshape(x.shape)         # (B, m, k, 3)
-        r = self.C(x, x_prev) - self.rest                                           # (B, m)
-        return wrap_angle(r) if self.angular_wrap else r
+        return self.C(x, x_prev)
+
+    def read(self, state: State) -> jnp.ndarray:
+        """(B, m) the readings this state predicts (clipped to [low, high], as the sensor)."""
+        r = self._C(state) - self.rest                                              # (B, m)
+        r = wrap_angle(r) if self.angular_wrap else r
+        if self.low is not None or self.high is not None:
+            r = jnp.clip(r, self.low, self.high)
+        return r
 
     def target(self, state: State) -> jnp.ndarray:
-        """(B, m) the measured readings (+ the zero offset): `apply` drives `C(x)` to these."""
-        return state.observation[:, self.obs_index] + self.rest
+        """(B, m) the measured readings (+ the zero offset): `apply` drives `C(x)` to these.
+
+        A reading at the sensor's `low` / `high` limit is saturated ("this far or
+        further", e.g. a ToF out of range), so it says too little to pull towards: there
+        the target is the current `C`, the residual is 0 and the state is left alone."""
+        target = state.observation[:, self.obs_index] + self.rest                  # (B, m)
+        if self.low is None and self.high is None:
+            return target
+        return jnp.where(self.in_range(state), target, self._C(state))
+
+    def in_range(self, state: State) -> jnp.ndarray:
+        """(B, m) bool: the reading in `state.observation` is strictly inside (low, high)."""
+        obs = state.observation[:, self.obs_index]                                  # (B, m)
+        ok = jnp.ones(obs.shape, bool)
+        if self.low is not None:
+            ok &= obs > self.low
+        if self.high is not None:
+            ok &= obs < self.high
+        return ok
 
 
 def wrap_angle(a: jnp.ndarray) -> jnp.ndarray:
@@ -81,10 +110,13 @@ class MeasurementBuilder(ConstraintBuilder):
     from (joint angles, gravity); only read those derived from it (joint velocity, gyro)."""
 
     def __init__(self, C: Callable, name: str = None, angular_wrap: bool = False,
-                 zero: bool = False, enforced: bool = True):
+                 zero: bool = False, enforced: bool = True, low: float | None = None,
+                 high: float | None = None):
         super().__init__(C, name=name, angular_wrap=angular_wrap)
         self.zero = zero
         self.enforced = enforced
+        self.low = low
+        self.high = high
 
     def add_constraint(self, points: List[int], alpha: float, obs_index: int):
         return super().add_constraint(points, alpha, control=obs_index)
@@ -96,7 +128,7 @@ class MeasurementBuilder(ConstraintBuilder):
             MeasurementConstraint.create(
                 state, cs['points'], cs['alphas'], self.C, obs_index=cs['controls'],
                 name=cs['name'], angular_wrap=self.angular_wrap, zero=self.zero,
-                enforced=self.enforced)
+                enforced=self.enforced, low=self.low, high=self.high)
             for cs in self.constraint_sets
         ]
 
@@ -139,16 +171,19 @@ class GravityBuilder(MeasurementBuilder):
     the IMU sits on. Depends only on corner differences, so it rotates that body without
     translating it, and leaves yaw free.
 
-    Use x and y: z follows from |g| = 1 for tilts under 90° (z alone has no gradient
-    when upright, and a noisy reading isn't unit length, so x, y, z can't all hold)."""
+    Enforce x and y: z follows from |g| = 1 for tilts under 90° (z alone has no gradient
+    when upright, and a noisy reading isn't unit length, so x, y, z can't all hold).
+    z is read only (`enforced=False`): it tells a tilt θ from 180° − θ, which x and y
+    can't (see `tac.model.estimate.upright`)."""
 
-    def __init__(self, mount: np.ndarray, component: int, name: str | None = None):
+    def __init__(self, mount: np.ndarray, component: int, name: str | None = None,
+                 enforced: bool = True):
         mount = jnp.asarray(mount, dtype=jnp.float32)
 
         def C(points: jnp.ndarray, points_prev: jnp.ndarray) -> jnp.ndarray:  # (B, n, 3, 3) -> (B, n)
             return (imu_axes(points, mount) @ DOWN)[..., component]
 
-        super().__init__(C, name=name or f"gravity_{'xyz'[component]}")
+        super().__init__(C, name=name or f"gravity_{'xyz'[component]}", enforced=enforced)
         self.mount = mount
         self.component = component
 
@@ -180,6 +215,36 @@ class GyroBuilder(MeasurementBuilder):
         super().__init__(C, name=name or f"gyro_{'xyz'[component]}", enforced=enforced)
         self.mount = mount
         self.component = component
+
+
+# --- foot ToF (distance) sensors ----------------------------------------------------------
+
+class TofBuilder(MeasurementBuilder):
+    """Time-of-flight distance (m) from a sensor to the floor plane along its ray, as
+    the sim's `get_tof`: `(z - floor_z) / cos`, `cos` = how straight down the ray points.
+    Points: [sensor site, origin, +axis0, +axis1], the last three corners of the body it
+    sits on; the ray is a fixed combination `mount` of their Gram–Schmidt frame (as the
+    IMU's axes: `imu_mount` row 2 for a site whose +z is the ray).
+
+    `floor_z` is the real floor (what the sensor sees), not the model's contact height.
+    Readings at `low` / `high` are out of range and not enforced (see
+    `MeasurementConstraint.target`); a ray pointing level or up predicts beyond any
+    range (`cos` floored at `min_cos`), so `read` gives `high`. Enforced: it is the
+    sensor the robot's height comes from."""
+
+    def __init__(self, mount: np.ndarray, floor_z: float = 0.0, low: float | None = 0.0,
+                 high: float | None = 0.2, min_cos: float = 1e-2, name: str | None = None):
+        mount = jnp.asarray(mount, dtype=jnp.float32)                       # (3,) ray in the corner frame
+
+        def C(points: jnp.ndarray, points_prev: jnp.ndarray) -> jnp.ndarray:  # (B, n, 4, 3) -> (B, n)
+            frame = gram_schmidt(points[..., 1, :], points[..., 2, :], points[..., 3, :])  # (B, n, 3, 3)
+            ray = mount @ frame                                             # (B, n, 3) world
+            cos = jnp.maximum(-ray[..., 2], min_cos)
+            return (points[..., 0, 2] - floor_z) / cos
+
+        super().__init__(C, name=name or 'tof', low=low, high=high)
+        self.mount = mount
+        self.floor_z = floor_z
 
 
 # --- joint encoders -----------------------------------------------------------------------

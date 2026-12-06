@@ -49,6 +49,8 @@
             <geom type="mesh" pos="0.0207 0.1125 0.0864" quat="0.707107 -0.707107 0 -0" mesh="left_foot_left_side" />
             <geom type="mesh" pos="0.0207 0.1125 0.0864" quat="0.707107 -0.707107 0 -0" mesh="left_lower_leg" />
             <site name="l_foot" pos="0.00677821 -0.137162 0.0102" />
+            <!-- foot ToF sensor: the ray is the site's +z (straight down at home) -->
+            <site name="l_tof" pos="0.013619 -0.118368 0.0102" zaxis="-0.34202 -0.939693 0" />
           </body>
         </body>
       </body>
@@ -75,6 +77,8 @@
             <geom type="mesh" pos="0.0207 -0.1125 0.0864" quat="0.707107 0.707107 0 0" mesh="right_lower_leg" />
             <geom type="mesh" pos="0.0207 -0.1125 0.0864" quat="0.707107 0.707107 0 0" mesh="right_foot_left_side" />
             <site name="r_foot" pos="0.00677821 0.137162 0.0102" />
+            <!-- foot ToF sensor: the ray is the site's +z (straight down at home) -->
+            <site name="r_tof" pos="0.013619 0.118368 0.0102" zaxis="-0.34202 0.939693 0" />
           </body>
         </body>
       </body>

@@ -72,7 +72,7 @@ _ATTRS = {
     'freejoint': {'name'},
     'joint': {'name', 'type', 'axis', 'range', 'pos'},
     'geom': {'type', 'mesh', 'pos', 'quat'},
-    'site': {'name', 'pos', 'quat'},
+    'site': {'name', 'pos', 'quat', 'zaxis'},
     'actuator': set(),
     'keyframe': set(),
     'key': {'name', 'qpos', 'ctrl'},
@@ -122,8 +122,26 @@ def _quat_to_mat(q: np.ndarray) -> np.ndarray:
     ])
 
 
+def _zaxis_to_mat(z: np.ndarray) -> np.ndarray:
+    """(3,) direction -> (3, 3) the smallest rotation taking +z onto it (MuJoCo's `zaxis`)."""
+    z = z / np.linalg.norm(z)
+    c = z[2]                                           # cos of the angle from +z
+    k = np.array([-z[1], z[0], 0.0])                   # +z × z, |k| = sin
+    s = np.linalg.norm(k)
+    if s < 1e-12:
+        return np.eye(3) if c > 0 else np.diag([1.0, -1.0, -1.0])   # 180° about x
+    k = k / s
+    K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+    return np.eye(3) + s * K + (1 - c) * K @ K          # Rodrigues
+
+
 def _local(el: ET.Element) -> tuple[np.ndarray, np.ndarray]:
-    """Element's (pos (3,), rot (3, 3)) relative to its parent frame."""
+    """Element's (pos (3,), rot (3, 3)) relative to its parent frame (`quat`, or for a
+    site `zaxis`)."""
+    if 'zaxis' in el.attrib:
+        if 'quat' in el.attrib:
+            raise ValueError(f"{el.tag} {el.get('name')}: give quat or zaxis, not both")
+        return _vec(el, 'pos', '0 0 0'), _zaxis_to_mat(_vec(el, 'zaxis', ''))
     return _vec(el, 'pos', '0 0 0'), _quat_to_mat(_vec(el, 'quat', '1 0 0 0'))
 
 

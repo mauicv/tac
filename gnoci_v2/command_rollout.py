@@ -35,7 +35,7 @@ from generate_rollouts import make_env
 from match_rollout import MJCF, record_rollout, render_mujoco, render_tac, tac_observation
 from tac.io import load_mjcf
 from tac.model.builder import ModelBuilder
-from tac.model.estimate import match_state
+from tac.model.estimate import match_state, upright
 
 
 def main() -> None:
@@ -45,8 +45,8 @@ def main() -> None:
     parser.add_argument("--amplitude", type=float, default=1.0)
     parser.add_argument("--noise-level", type=float, default=1.0, help="Scales the env's sensor noise; 0 = clean.")
     parser.add_argument("--num-iter", type=int, default=20, help="Constraint sweeps per substep.")
-    parser.add_argument("--speed", type=float, default=1.0,
-                        help="Video playback speed relative to real time (0.25 = 4x slower).")
+    parser.add_argument("--speed", type=float, default=0.5,
+                        help="Video playback speed relative to real time (default 0.5 = 2x slower).")
     parser.add_argument("--width", type=int, default=640)
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path(__file__).parent / "recordings")
@@ -87,7 +87,7 @@ def main() -> None:
 
     tac_frames = render_tac(model, tac_x, args.width, args.height)
     save(args.out_dir / f"rollout_seed{args.seed}_command", env, roll, sim_frames, tac_frames,
-         tac_x, tac_obs, "tac  commands (open loop)", args.speed)
+         tac_x, tac_obs, "tac  commands (open loop)", args.speed, np.asarray(upright(model, obs)))
 
 
 if __name__ == "__main__":

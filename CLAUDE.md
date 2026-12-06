@@ -98,9 +98,16 @@ from day one** as `(B, N, 3)`, and velocity is implicit (Verlet: `v = x_current 
   body rate in the IMU frame from the frame's turn between `x_prev` and `x`.
   `JointAngleBuilder` (MuJoCo-sign angle, 0 at the build pose via `zero=True`: `rest` is
   then a reading offset) and `JointVelocityBuilder(dt)` on an actuator's 4 hinge points.
+  `TofBuilder(mount, floor_z, low, high)`: foot ToF distance to the floor plane along the
+  sensor's ray, `(z − floor_z) / cos` (as the sim's `get_tof`); points [site, 3 body corners],
+  ray = fixed `mount` combination of the corners' frame (as the IMU). `floor_z` is the real
+  floor (0 in the sim), not `model.floor_z` (lowest mesh vertex, 1 mm up).
+  `low` / `high` (any measurement): the sensor's range. A reading at a limit is saturated
+  ("this far or further"), so `target` returns the current `C` there (residual 0, not
+  enforced) and `read` clips to the range.
   `enforced` (per measurement, set by its builder): whether `estimate` pulls the state
   towards it; `False` = only read by `observe`. **Principle: enforce the sensors the state is
-  derived from (joint angles, gravity; ToF to come), only read those derived from the state
+  derived from (joint angles, gravity, foot ToF), only read those derived from the state
   (joint velocity from the joint angles; the gyro).** Velocity follows from successive
   estimates. Enforcing a rate reading by moving `x` (x_prev is fixed) fights the pose
   readings and the estimate diverges; doing it properly (e.g. a raw gyro/accelerometer
@@ -109,15 +116,18 @@ from day one** as `(B, N, 3)`, and velocity is implicit (Verlet: `v = x_current 
   applies linear drag) and `Gravity` (adds `g·dt²` to `x_current` only). **Inertia is the one
   effect that advances `x_previous`, and must run before Gravity** — Gravity deliberately does
   not touch `x_previous` so momentum accumulates.
-- `io/mjcf.py` — `load_mjcf(path) -> RobotSpec` (body tree, mesh verts, hinges, sites,
-  actuator → joint map, home keyframe) from a MuJoCo XML.
+- `io/mjcf.py` — `load_mjcf(path) -> RobotSpec` (body tree, mesh verts and triangles, hinges,
+  sites (`quat` or `zaxis`), actuator → joint map, home keyframe) from a MuJoCo XML.
 - `model/builder.py` — `ModelBuilder.from_spec(spec).build() -> Model`: a PCA box per body,
   hinge axis points, actuators, floor contacts (lowest mesh vertices) and sites. Box corners
   are only the rigid scaffold and may poke below the floor; only contact points collide.
   `from_spec(imu_site='imu', encoders=True)` also calls `add_imu` (gravity x, y + gyro x, y, z)
   and `add_encoder` per actuated joint (`{joint}_pos`, `{joint}_vel`), filling
   `model.measurements`, `model.observations` (reading name → observation column),
-  `model.imu` and `model.encoders`; `model.floor_z` is stored. `build(total_mass=..., contact_alpha,
+  `model.imu` and `model.encoders`; and `add_tof` per site in `tof_sites=('l_tof', 'r_tof')`
+  (column `{site}`; `tof_floor_z=0`, `tof_range=(0, 0.2)` — the sim's clip, a placeholder
+  until the real sensor is chosen; `tof_alpha=TOF_ALPHA` 1e-4, which leaves the ToF residual
+  at the sensor noise in `estimate`), filling `model.tofs`; `model.floor_z` is stored. `build(total_mass=..., contact_alpha,
   contact_beta, friction_alpha, learn_contact=True, dt=0.002)`: the floor is a contact then a friction
   constraint per contact point, last in `model.constraints`; actuators, floor and the mass
   split are learnable by default. `model.simulator(num_iter)` builds the `Simulator` with the model's `dt` (the rate readings
@@ -126,9 +136,15 @@ from day one** as `(B, N, 3)`, and velocity is implicit (Verlet: `v = x_current 
 - `model/estimate.py` — `match_state(model, observation, state=None)`: a state at rest matching
   a reading (e.g. a dataset rollout's start): exact joint angles by rigidly rotating each
   encoder joint's child subtree about its hinge (the measurement constraints alone converge
-  very slowly through the hard lengths), rigid pre-rotation to the measured gravity, then
-  the (pose) measurement + rigid constraints (actuators left out when there are encoders),
-  then dropped onto the floor. Contact (ToF) measurements are still to do.
+  very slowly through the hard lengths), rigid pre-rotation to the measured gravity, a
+  vertical shift to the in-range foot ToF readings (inverse-variance weighted, variance
+  `tof_sigma² + (tof_kappa·reading)²`: pose noise makes a raised foot's long reading
+  unreliable), then the (pose) measurement + rigid constraints (actuators left out when there
+  are encoders; ToF left out, it would bend the pose), then dropped onto the floor only where
+  no ToF reading was in range.
+  `upright(model, observation, max_tilt=MAX_TILT)` (60°, the dataset's fall condition):
+  (B,) bool, from the read-only gravity z column (`imu_gravity_z`, which tells a tilt θ from
+  180° − θ; gravity x, y alone can't).
 - `viz/renderer.py` — `pyvista`-based `Renderer(state, lines, faces)` (interactive, or
   `off_screen=True` + `image()`). Optional `meshes={name: (point_ids, verts, tris)}` (e.g.
   `model.render_meshes()`: the STL triangles `load_mjcf` keeps per body as `Body.faces`)
@@ -142,7 +158,13 @@ from day one** as `(B, N, 3)`, and velocity is implicit (Verlet: `v = x_current 
   `estimate_rollout.py` (same, but tac starts from `match_state` and is rolled forward with
   `Simulator.estimate`, actuator targets = measured joint angles) and `command_rollout.py`
   (from `match_state`, then open loop: `Simulator.step` driven by the recorded commands, no
-  readings; the bare XPBD prior). All take `--speed` (video playback, 0.25 = 4x slower).
+  readings; the bare XPBD prior) and `policy_rollout.py` (a trained gnoci-v2 PPO policy, default
+  checkpoint `spent-holy-fail` in the sibling checkout, restored with orbax + brax, drives the
+  env with a held `--command`; tracked with `estimate` as estimate_rollout; logs true vs tac
+  base x, y and forward velocity (IMU-site velocity along IMU x) to a `.csv`; `--imu-alpha` 0.1 by default: a hard gravity reading makes the body jitter with its noise;
+  `plot_policy_rollout.py` plots the log) and `tac_policy_rollout.py` (the same policy closed loop *in tac*: its
+  33-dim obs built from `sim.observe` + command, last action, gait clock; 10 ms action latency;
+  env sensor noise; MuJoCo's own policy rollout beside it for reference). All take `--speed` (video playback, 0.25 = 4x slower).
 
 ## Commands
 
@@ -168,6 +190,14 @@ saves only what the real robot can measure: gyro, gravity direction, joint angle
 velocities and foot ToF distances (20 dims), with sensor noise and fixed latency (actuators 10 ms, IMU 6 ms). Nothing else is random:
 every rollout starts at home and pushes are off. Only the sole spheres collide in
 that sim, so steps after a fall are invalid. Each rollout's `length` marks where they start.
+
+**Filter fallen / over-tilted readings before training.** `match_state` and `estimate` take
+gravity from x and y only and assume a tilt under 90°, so a fallen robot (e.g. lying at
+170°) reads like an upright one and `match_state` turns it into a plausible upright pose:
+fine in a video, but bad training data. Keep only `obs[e, :length[e]]` and also drop
+readings where `tac.model.estimate.upright(model, obs)` is False (the real robot has no
+`length`, so `upright` is the filter there). The rollout scripts mark such frames in the
+video ("INVALID: tilt > 60°") and save the mask as `upright` in the estimate/command `.npz`.
 
 `gnoci-v2` (the MuJoCo sim package) is a **dev** dependency pointing to `../gnoci/gnoci-v2`,
 so it needs that sibling checkout; `playground` (mujoco_playground, needed by its envs) is

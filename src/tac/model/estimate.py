@@ -1,15 +1,38 @@
 """Observation -> state helpers built on the model's measurement constraints."""
 from __future__ import annotations
 
+import math
+
 import jax.numpy as jnp
 
 from tac.constraints.autograd import AutogradConstraint
 from tac.constraints.builders import hinge_angle
-from tac.constraints.measurement import DOWN, imu_axes, wrap_angle
+from tac.constraints.measurement import DOWN, gram_schmidt, imu_axes, wrap_angle
 from tac.core.sim import Simulator
 from tac.core.state import State
 
 FLOOR = ('floor_contact', 'floor_friction')     # constraint names left out of the static solve
+MAX_TILT = math.radians(60)                     # the dataset's fall condition (gnoci-v2 min_upright)
+
+
+def upright(model, observation: jnp.ndarray, max_tilt: float = MAX_TILT) -> jnp.ndarray:
+    """(B,) bool: the IMU reading in `observation` (B, n_obs) is tilted at most `max_tilt`
+    (rad) from upright. Use it to drop readings before `match_state` / `estimate` (e.g.
+    for training data): both take gravity from x and y only, assuming a tilt under 90°,
+    so a robot lying at 170° reads like one at 10° and comes out upright.
+
+    Uses gravity z when the model reads it (it tells θ from 180° − θ): upright where
+    g_z ≤ −cos(max_tilt) (g normalised). Without it, only |g_xy| ≤ sin(max_tilt), which
+    can't catch a tilt past 90°. Without an IMU everything counts as upright."""
+    imu = model.imu
+    if imu is None:
+        return jnp.ones(observation.shape[0], bool)
+    g_xy = jnp.stack([observation[:, c] for c in imu.columns], -1)            # (B, 2)
+    if imu.z_column is None:
+        return jnp.linalg.norm(g_xy, axis=-1) <= math.sin(max_tilt)
+    g = jnp.concatenate([g_xy, observation[:, imu.z_column, None]], -1)        # (B, 3)
+    g_z = g[:, 2] / jnp.maximum(jnp.linalg.norm(g, axis=-1), 1e-8)
+    return g_z <= -math.cos(max_tilt)
 
 
 def _subtree_points(model, body: str) -> list[int]:
@@ -64,6 +87,40 @@ def _set_joint_angles(model, state: State) -> State:
     return state.replace(x_current=x)
 
 
+def _lift_to_tof(model, state: State, sigma: float = 0.003, kappa: float = 0.2
+                 ) -> tuple[State, jnp.ndarray]:
+    """Shift the robot vertically so its foot ToF sensors read what was measured.
+
+    A sensor at height h above the floor with its ray at cos c from straight down reads
+    h / c, so a vertical shift dz changes its reading by dz / c: each in-range sensor
+    asks for dz = (measured − predicted) · c. The shift is their inverse-variance
+    weighted mean, variance sigma² + (kappa · reading)²: sigma is the sensor's own noise,
+    and kappa (≈ rad) how much the pose's error (noisy joint angles, gravity) tilts a
+    long ray, so a raised foot's long reading counts less than a stance foot's short one
+    (on the seed-0 rollout the plain mean was off by up to 45 mm, this by 16).
+    Returns the state and (B,) whether any sensor was in range; where none was, the
+    robot is not moved."""
+    x = state.x_current                                                        # (B, N, 3)
+    dzs, ws = [], []
+    for t in model.tofs.values():
+        p = x[:, jnp.asarray(t.points)]                                        # (B, 4, 3)
+        ray = jnp.asarray(t.mount, jnp.float32) @ gram_schmidt(p[:, 1], p[:, 2], p[:, 3])  # (B, 3)
+        cos = jnp.maximum(-ray[:, 2], 1e-2)                                    # (B,)
+        measured = state.observation[:, t.column]                              # (B,)
+        predicted = (p[:, 0, 2] - t.floor_z) / cos
+        ok = jnp.ones_like(measured, bool)
+        if t.low is not None:
+            ok &= measured > t.low
+        if t.high is not None:
+            ok &= measured < t.high
+        dzs.append((measured - predicted) * cos)
+        ws.append(jnp.where(ok, 1.0 / (sigma**2 + (kappa * measured)**2), 0.0))
+    dz, w = jnp.stack(dzs, -1), jnp.stack(ws, -1)                              # (B, n_tof)
+    total = w.sum(-1)                                                          # (B,)
+    dz = (w * dz).sum(-1) / jnp.where(total > 0, total, 1.0)
+    return state.replace(x_current=x.at[..., 2].add(dz[:, None])), total > 0
+
+
 def _rotate_to_gravity(model, state: State) -> State:
     """Rigidly rotate every point (about the IMU frame origin) by the smallest rotation
     that makes the IMU's predicted gravity equal the measured one.
@@ -95,14 +152,18 @@ def _rotate_to_gravity(model, state: State) -> State:
 
 
 def match_state(model, observation: jnp.ndarray, state: State | None = None, num_iter: int = 20,
-                on_floor: bool = True) -> State:
+                on_floor: bool = True, tof_sigma: float = 0.003, tof_kappa: float = 0.2) -> State:
     """A state at rest that reproduces `observation` (B, n_obs) (laid out by
     `model.observations`), e.g. the start of a recorded rollout.
 
     From `state` (default: the model's home state, broadcast to the batch): write the
-    observation in, rotate the robot to the measured gravity, relax the rigid + actuator +
-    measurement constraints, then (`on_floor`) shift it vertically so its lowest contact
-    point sits on the floor. Velocity is zero. x, y and yaw are kept from `state`
+    observation in, set the measured joint angles, rotate the robot to the measured
+    gravity, shift it vertically to the foot ToF readings (if the model has ToF sensors
+    and any reading is in range), relax the rigid + measurement constraints, then
+    (`on_floor`, only where no ToF reading gave the height) shift it vertically so its
+    lowest contact point sits on the floor. Velocity is zero. Assumes the robot is less
+    than 90° from upright (gravity x, y only): check readings with `upright` first. `tof_sigma`, `tof_kappa`:
+    how the ToF readings are weighted (see `_lift_to_tof`). x, y and yaw are kept from `state`
     (unobservable). Readings that aren't `enforced` (gyro, joint velocity) don't act. With
     encoders the joint angles come from them and the actuators are left out; without, from
     the actuator commands in `state.control` (and converge slowly that way).
@@ -119,16 +180,26 @@ def match_state(model, observation: jnp.ndarray, state: State | None = None, num
         state = _set_joint_angles(model, state)     # before gravity: that rotates the whole robot
     if model.imu is not None:
         state = _rotate_to_gravity(model, state)
+    has_height = jnp.zeros(state.x_current.shape[0], bool)                     # (B,)
+    if model.tofs:
+        state, has_height = _lift_to_tof(model, state, tof_sigma, tof_kappa)
     # no floor; and no damping: this is a static solve, and damping (which resists
     # x - x_previous) would hold the pose back where it started
     skip = FLOOR + (('joint',) if model.encoders else ())   # actuators would fight the encoders
     rigid = [c.replace(beta=jnp.zeros_like(c.beta)) for c in model.constraints
              if isinstance(c, AutogradConstraint) and c.name not in skip]
+    # the ToF readings are left out: they set the height above (weighted by how far each
+    # reads); as hard constraints here they would bend the pose away from the joint and
+    # gravity readings (noisy sensors can't all hold exactly: joint angles came out 0.045
+    # rad off on the seed-0 rollout)
+    tof_names = set(model.tofs)
+    measurements = [m for m in model.measurements if m.name not in tof_names]
     sim = Simulator(rigid, [], model.masses, num_iter=num_iter, dt=1.0,
-                    measurements=model.measurements)                  # only the enforced ones act
+                    measurements=measurements)                        # only the enforced ones act
     state = sim.constraint_step(state, measure=True)
-    if on_floor and model.contacts:
+    if on_floor and model.contacts:   # only where no ToF reading gave the height
         ids = jnp.asarray([i for v in model.contacts.values() for i in v])
         dz = model.floor_z - state.x_current[:, ids, 2].min(axis=1)              # (B,)
+        dz = jnp.where(has_height, 0.0, dz)
         state = state.replace(x_current=state.x_current.at[..., 2].add(dz[:, None]))
     return state.replace(x_previous=state.x_current)

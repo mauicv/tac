@@ -23,7 +23,7 @@ from tac.core.state import State
 from tac.effects.inertial import Gravity, Inertia
 from tac.io.mjcf import RobotSpec
 from tac.model.geometry import OrientedBox, box_frame_corners, oriented_box, patch_corners
-from tac.constraints.measurement import (GravityBuilder, GyroBuilder, JointAngleBuilder,
+from tac.constraints.measurement import (GravityBuilder, GyroBuilder, JointAngleBuilder, TofBuilder,
                                         JointVelocityBuilder, MeasurementBuilder, imu_mount)
 
 
@@ -42,14 +42,20 @@ CONTACT_ALPHA = 1e-3
 CONTACT_BETA = 20.0
 FRICTION_ALPHA = 1e-4
 
+# Foot ToF compliance: in `estimate` (seed-0 rollout, dt 2 ms, total_mass 1) this leaves the
+# ToF residual at the sensor's own noise (±3 mm uniform: mean |error| 1.5 mm) and the joint
+# angles a little closer than a hard (0) ToF does; 1e-3 lets the ToF drift by up to 23 mm.
+TOF_ALPHA = 1e-4
+
 
 @dataclass
 class Imu:
     site: str
     points: list[int]            # body corners [origin, +axis0, +axis1] the IMU frame is built from
     mount: np.ndarray            # (3, 3) row k = IMU axis k in that corner frame
-    columns: tuple[int, int]     # observation columns of gravity x, y
+    columns: tuple[int, int]     # observation columns of gravity x, y (enforced)
     gyro_columns: tuple[int, int, int]  # observation columns of gyro x, y, z
+    z_column: int | None = None  # observation column of gravity z (read only: up vs. down)
     alpha: float = 0.0           # gravity compliance (the gyro is only read, never enforced)
 
 
@@ -59,6 +65,18 @@ class Encoder:
     points: list[int]            # [axis0, axis1, child arm, parent arm], as the actuator's
     columns: tuple[int, int]     # observation columns of angle, velocity
     alpha: float = 0.0           # angle compliance (the velocity is only read, never enforced)
+
+
+@dataclass
+class Tof:
+    site: str
+    points: list[int]            # [site, body corners origin, +axis0, +axis1]
+    mount: np.ndarray            # (3,) the ray in that corner frame
+    column: int                  # observation column of the distance
+    floor_z: float = 0.0         # the real floor the sensor sees (not the contact height)
+    low: float | None = 0.0      # range: readings at a limit are out of range, not enforced
+    high: float | None = 0.2
+    alpha: float = 0.0           # compliance (sensor trust; 0 = hard)
 
 
 @dataclass
@@ -79,6 +97,7 @@ class Model:
     observations: dict[str, int] = field(default_factory=dict)  # reading name -> observation column
     imu: Imu | None = None
     encoders: dict[str, Encoder] = field(default_factory=dict)  # joint name -> encoder
+    tofs: dict[str, Tof] = field(default_factory=dict)  # site name -> foot ToF sensor
     masses: Masses | None = None # per-point masses
     dt: float = 0.002            # sim step the rate measurements (gyro, joint velocity) assume
     joint_bodies: dict[str, tuple[str, str]] = field(default_factory=dict)  # joint -> (parent, child)
@@ -124,6 +143,7 @@ class ModelBuilder:
     site_rots: dict[str, np.ndarray] = field(default_factory=dict)   # (3, 3) columns = axes
     imu: Imu | None = None
     encoders: dict[str, Encoder] = field(default_factory=dict)
+    tofs: dict[str, Tof] = field(default_factory=dict)
     observations: dict[str, int] = field(default_factory=dict)
     boxes: dict[str, OrientedBox] = field(default_factory=dict)
     lines: list[tuple[int, int]] = field(default_factory=list)
@@ -276,8 +296,9 @@ class ModelBuilder:
 
     def add_imu(self, site: str, alpha: float = 0.0) -> Imu:
         """IMU at `site` (which needs an orientation): observation columns
-        `{site}_gravity_x`, `{site}_gravity_y` (gravity direction) and `{site}_gyro_x/y/z`
-        (angular velocity, rad/s), one measurement constraint each. The IMU frame is a
+        `{site}_gravity_x`, `{site}_gravity_y` (gravity direction, enforced),
+        `{site}_gyro_x/y/z` (angular velocity, rad/s) and `{site}_gravity_z` (read only: up
+        vs. down, for `tac.model.estimate.upright`), one measurement constraint each. The IMU frame is a
         fixed rotation of a Gram–Schmidt frame on 3 corners of the site's body. `alpha` is the
         gravity compliance (sensor trust; 0 = hard); the gyro is only read (not `enforced`)."""
         if self.imu is not None:
@@ -288,8 +309,9 @@ class ModelBuilder:
         mount = imu_mount(np.stack([self.positions[i] for i in points]), self.site_rots[site])
         columns = tuple(self._add_observation(f"{site}_gravity_{a}") for a in 'xy')
         gyro_columns = tuple(self._add_observation(f"{site}_gyro_{a}") for a in 'xyz')
+        z_column = self._add_observation(f"{site}_gravity_z")
         self.imu = Imu(site=site, points=points, mount=mount, columns=columns,
-                       gyro_columns=gyro_columns, alpha=alpha)
+                       gyro_columns=gyro_columns, z_column=z_column, alpha=alpha)
         return self.imu
 
     def add_encoder(self, joint: str, alpha: float = 0.0) -> Encoder:
@@ -305,6 +327,23 @@ class ModelBuilder:
         self.encoders[joint] = Encoder(joint, self._hinge_points(joint), columns, alpha)
         return self.encoders[joint]
 
+    def add_tof(self, site: str, floor_z: float = 0.0, low: float | None = 0.0,
+                high: float | None = 0.2, alpha: float = 0.0) -> Tof:
+        """Foot ToF distance sensor at `site` (which needs an orientation; its +z is the
+        ray): observation column `{site}`, the distance (m) to the floor plane at
+        `floor_z` along the ray. Readings at `low` / `high` are out of range and not
+        enforced. `alpha`: compliance (sensor trust; 0 = hard)."""
+        if site in self.tofs:
+            raise ValueError(f"tof {site} already added")
+        if site not in self.site_rots:
+            raise ValueError(f"tof: site {site} not added, or added without an orientation")
+        corners = box_frame_corners(self.bodies[self.site_bodies[site]])
+        mount = imu_mount(np.stack([self.positions[i] for i in corners]), self.site_rots[site])[2]
+        column = self._add_observation(site)
+        self.tofs[site] = Tof(site, [self.sites[site], *corners], mount, column, floor_z, low,
+                              high, alpha)
+        return self.tofs[site]
+
     def _measurement_builders(self, dt: float) -> list[MeasurementBuilder]:
         builders = []
         if self.imu is not None:
@@ -312,6 +351,8 @@ class ModelBuilder:
             for k, column in enumerate(imu.columns):
                 gb = GravityBuilder(imu.mount, component=k, name=f"{imu.site}_gravity_{'xy'[k]}")
                 builders.append(gb.add_constraint(imu.points, imu.alpha, obs_index=column))
+            gz = GravityBuilder(imu.mount, component=2, name=f"{imu.site}_gravity_z", enforced=False)
+            builders.append(gz.add_constraint(imu.points, 0.0, obs_index=imu.z_column))
             for k, column in enumerate(imu.gyro_columns):
                 gb = GyroBuilder(imu.mount, component=k, dt=dt, name=f"{imu.site}_gyro_{'xyz'[k]}")
                 builders.append(gb.add_constraint(imu.points, 0.0, obs_index=column))
@@ -321,16 +362,27 @@ class ModelBuilder:
                 angle.add_constraint(e.points, e.alpha, obs_index=e.columns[0])
                 velocity.add_constraint(e.points, 0.0, obs_index=e.columns[1])
             builders += [angle, velocity]
+        for t in self.tofs.values():
+            tb = TofBuilder(t.mount, floor_z=t.floor_z, low=t.low, high=t.high, name=t.site)
+            builders.append(tb.add_constraint(t.points, t.alpha, obs_index=t.column))
         return builders
 
     @classmethod
     def from_spec(cls, spec: RobotSpec, contact_eps: float = 0.0015,
                   imu_site: str | None = 'imu', encoders: bool = True,
+                  tof_sites: tuple[str, ...] = ('l_tof', 'r_tof'), tof_floor_z: float = 0.0,
+                  tof_range: tuple[float | None, float | None] = (0.0, 0.2),
+                  tof_alpha: float = TOF_ALPHA, imu_alpha: float = 0.0,
+                  encoder_alpha: float = 0.0,
                   **kwargs) -> ModelBuilder:
         """Build from a loaded robot. Contacts: per body, the mesh vertices within
         `contact_eps` of the robot's lowest point (reduced to ≤4 corners). The IMU is the
         site named `imu_site`, if the robot has one. `encoders`: an encoder (angle and
-        velocity) on every actuated joint."""
+        velocity) on every actuated joint. `tof_sites`: foot ToF sensors on those sites
+        (where the robot has them), seeing the floor at `tof_floor_z`, range `tof_range`,
+        compliance `tof_alpha`. `imu_alpha`: compliance of the IMU gravity reading (0 = hard;
+        > 0 trusts a noisy reading less, so the estimated body tilts less with the noise).
+        `encoder_alpha`: the same for the joint-angle readings."""
         builder = cls(**kwargs)
         for body in spec.bodies.values():
             builder.add_body(body.name, body.verts)
@@ -343,10 +395,14 @@ class ModelBuilder:
         for site in spec.sites.values():
             builder.add_site(site.name, site.body, site.pos, site.rot)
         if imu_site in spec.sites:
-            builder.add_imu(imu_site)
+            builder.add_imu(imu_site, alpha=imu_alpha)
         if encoders:
             for a in spec.actuators:
-                builder.add_encoder(a.joint)
+                builder.add_encoder(a.joint, alpha=encoder_alpha)
+        for site in tof_sites:
+            if site in spec.sites:
+                builder.add_tof(site, floor_z=tof_floor_z, low=tof_range[0], high=tof_range[1],
+                                alpha=tof_alpha)
         z_min = min(b.verts[:, 2].min() for b in spec.bodies.values())
         for b in spec.bodies.values():
             patch = b.verts[b.verts[:, 2] < z_min + contact_eps]
@@ -441,6 +497,7 @@ class ModelBuilder:
             observations=dict(self.observations),
             imu=self.imu,
             encoders=dict(self.encoders),
+            tofs=dict(self.tofs),
             masses=masses,
             dt=dt,
             joint_bodies=dict(self.joint_bodies),
