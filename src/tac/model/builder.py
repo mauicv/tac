@@ -127,6 +127,10 @@ class ModelBuilder:
     actuator_alpha: float = ACTUATOR_ALPHA  # compliance of actuated joint angles
     beta: float = 0.0            # damping of rigid-body lengths (no effect while alpha = 0)
     actuator_beta: float = ACTUATOR_BETA    # damping of actuated joint angles
+    actuator_max_force: float | None = None # actuator force (torque) cap (AutogradConstraint
+                                            # max_force); None = no cap. Learned with alpha,
+                                            # beta when set. gnoci at total_mass 1: ~0.3-1
+                                            # caps big target jumps, small moves stay linear
     learn_actuators: bool = True # actuator alpha, beta are parameters (need both > 0)
     learn_masses: bool = True    # how the total mass splits over the points is a parameter
     min_half: float = 0.003      # minimum box half-extent (m)
@@ -155,6 +159,8 @@ class ModelBuilder:
         # the rigid scaffold is fixed; the actuators (servos) are what we learn
         self.lengths.learnable = False
         self.angles.learnable = self.learn_actuators
+        if self.actuator_max_force is not None:
+            self.angles.param_names = ('alpha', 'beta', 'max_force')
 
     # --- points -------------------------------------------------------------------------
 
@@ -246,8 +252,9 @@ class ModelBuilder:
         if joint not in self.joints:
             raise ValueError(f"actuator {name}: joint {joint} not added yet")
         column = len(self.actuators)
+        cap = float('inf') if self.actuator_max_force is None else self.actuator_max_force
         self.angles.add_constraint(self._hinge_points(joint), self.actuator_alpha,
-                                   control=column, beta=self.actuator_beta)
+                                   control=column, beta=self.actuator_beta, max_force=cap)
         self.actuators[name] = column
         return column
 

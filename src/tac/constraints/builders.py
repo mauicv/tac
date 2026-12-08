@@ -25,6 +25,7 @@ class ConstraintBuilder:
             'name': self.name,
             'controls': [],
             'betas': [],
+            'max_forces': [],
         }]
 
     def add_constraint(self,
@@ -32,9 +33,11 @@ class ConstraintBuilder:
             alpha: float,
             control: int = -1,
             beta: float = 0.0,
+            max_force: float = float('inf'),
         ):
         """`alpha`: compliance; `control`: column of state.control offsetting the target
-        (-1 = none); `beta`: damping (only acts when alpha > 0)."""
+        (-1 = none); `beta`: damping (only acts when alpha > 0); `max_force`: force cap
+        (see `AutogradConstraint`; inf = none)."""
         constraint_points = set(points)
         options = []
         for i, item in enumerate(self.constraint_sets):
@@ -46,6 +49,7 @@ class ConstraintBuilder:
                 'alphas': [alpha],
                 'controls': [control],
                 'betas': [beta],
+                'max_forces': [max_force],
                 'covered_points': constraint_points,
                 'name': self.name,
             })
@@ -55,6 +59,7 @@ class ConstraintBuilder:
             self.constraint_sets[ind]['alphas'].append(alpha)
             self.constraint_sets[ind]['controls'].append(control)
             self.constraint_sets[ind]['betas'].append(beta)
+            self.constraint_sets[ind]['max_forces'].append(max_force)
             self.constraint_sets[ind]['covered_points'].update(constraint_points)
         return self
 
@@ -73,6 +78,7 @@ class ConstraintBuilder:
                 beta=cs['betas'],
                 learnable=self.learnable,
                 param_names=self.param_names,
+                max_force=cs['max_forces'],
             )
             constraints.append(constraint)
         return constraints

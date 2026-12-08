@@ -16,6 +16,13 @@ class AutogradConstraint():
     learnable parameters, exposed in log space by `params()` (so they stay positive) and
     written back by `with_params()`.
 
+    `max_force` (m,): a cap on the constraint's force, |λ| ≤ max_force · dt² per step (λ is
+    the step's accumulated multiplier; the force is λ / dt²). inf (the default) = no cap.
+    E.g. a servo's torque limit. Only once λ converges to −C·dt²/α (α̃ ≫ Σ wᵢ|∇ᵢC|²) does the
+    cap mean "saturates once |C| > max_force · α"; with light points (gnoci at total_mass 1)
+    the masses set λ, so calibrate the cap by its effect. Learnable like alpha and beta
+    (`param_names`).
+
     `C: (B, n, k, 3), (B, n, k, 3) -> (B, n)` gets the constraint's points now and at the
     start of the step (`state.x_previous`), so it can measure motion over the step (e.g.
     friction). Most measures ignore the second argument. Its gradient is taken with
@@ -28,14 +35,15 @@ class AutogradConstraint():
     scale: jnp.ndarray
     control: jnp.ndarray
     rest: jnp.ndarray
-    
+    max_force: jnp.ndarray   # (m,) |λ| ≤ max_force · dt² (inf = no cap)
+
     lambda_shape: tuple[int, int]
     C: Callable = struct.field(pytree_node=False)
     grad_C: Callable = struct.field(pytree_node=False)
     name: str = struct.field(pytree_node=False)
     angular_wrap: bool = struct.field(pytree_node=False)
     learnable: bool = struct.field(pytree_node=False)    # param_names are parameters (see params())
-    param_names: tuple = struct.field(pytree_node=False) # which of ('alpha', 'beta') are learned
+    param_names: tuple = struct.field(pytree_node=False) # which of ('alpha', 'beta', 'max_force') are learned
 
     @classmethod
     def create(
@@ -51,6 +59,7 @@ class AutogradConstraint():
             beta: jnp.ndarray = None,
             learnable: bool = False,
             param_names: tuple = ('alpha', 'beta'),
+            max_force: jnp.ndarray = None,
             **fields,
         ):
         """Derives the solver fields (`idx`, `scale`, `rest`, `grad_C`, ...) and builds `cls`.
@@ -62,11 +71,13 @@ class AutogradConstraint():
         n, k = points.shape
         beta = jnp.zeros(n) if beta is None else beta
         beta = jnp.broadcast_to(jnp.asarray(beta, dtype=jnp.float32), (n,))
+        max_force = jnp.full(n, jnp.inf) if max_force is None else max_force
+        max_force = jnp.broadcast_to(jnp.asarray(max_force, dtype=jnp.float32), (n,))
         param_names = tuple(param_names)
-        if not set(param_names) <= {'alpha', 'beta'}:
-            raise ValueError(f"constraint {name}: param_names must be from ('alpha', 'beta'), "
-                             f"got {param_names}")
-        values = {'alpha': alpha, 'beta': beta}
+        if not set(param_names) <= {'alpha', 'beta', 'max_force'}:
+            raise ValueError(f"constraint {name}: param_names must be from ('alpha', 'beta', "
+                             f"'max_force'), got {param_names}")
+        values = {'alpha': alpha, 'beta': beta, 'max_force': max_force}
         if learnable and not all(np.all(np.asarray(values[p]) > 0) for p in param_names):
             raise ValueError(f"constraint {name}: learnable needs {' and '.join(param_names)} "
                              "> 0 (learned in log space)")
@@ -94,6 +105,7 @@ class AutogradConstraint():
             scale=scale,
             control=control,
             rest=rest,
+            max_force=max_force,
             lambda_shape=lambda_shape,
             grad_C=grad_C,
             C=C,
@@ -161,6 +173,8 @@ class AutogradConstraint():
         residual = - (C[..., None] + _alpha * lam + gamma * dC)                     # (B, m, 1)
         denom = jnp.clip((1 + gamma) * w_sum + _alpha, min=1e-6)
         d_lambda = residual / denom                                                 # (B, m, 1)
+        lam_max = self.max_force[None, :, None] * dt**2                             # (1, m, 1)
+        d_lambda = jnp.clip(lam + d_lambda, -lam_max, lam_max) - lam                # force cap
         upd = x + w * grad * d_lambda[:, :, :, None] * self.scale[None, :, :, :]    # (B, m, k, 3)
         state = state.update_x(self.idx, upd)
         return state, lam + d_lambda
