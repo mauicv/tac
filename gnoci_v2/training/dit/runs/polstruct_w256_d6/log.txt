@@ -1,0 +1,16 @@
+polstruct_w256_d6: policy 88990 train / 9900 val, policy_structured 258305 train / 29036 val
+normalisers (m): p_mu [-0.020880000665783882, -0.0013800000306218863, 0.1438799947500229]  p_sd [0.05327000096440315, 0.07349999994039536, 0.09775999933481216]  v_sd [0.004339999984949827, 0.004809999838471413, 0.004939999897032976]  d_sd [0.003920000046491623, 0.004490000195801258, 0.0033400000538676977]  r_sd [0.0026400000788271427, 0.002570000011473894, 0.005080000031739473]
+model: 7.76 M parameters, 81 particles + 6 actions + 1 sink tokens
+step   5000  train 0.2580  | policy: particle RMS mm  mean 4.629  one 5.660  tac 6.165  persist 8.054
+step   5000  train 0.2580  | policy_structured: particle RMS mm  mean 4.649  one 5.862  tac 5.999  persist 8.054
+             (1374 s)
+step  10000  train 0.2344  | policy: particle RMS mm  mean 4.519  one 5.412  tac 6.165  persist 8.054
+step  10000  train 0.2344  | policy_structured: particle RMS mm  mean 4.468  one 5.571  tac 5.999  persist 8.054
+             (2724 s)
+step  15000  train 0.2214  | policy: particle RMS mm  mean 4.417  one 5.297  tac 6.165  persist 8.054
+step  15000  train 0.2214  | policy_structured: particle RMS mm  mean 4.353  one 5.456  tac 5.999  persist 8.054
+             (4073 s)
+step  20000  train 0.2161  | policy: particle RMS mm  mean 4.365  one 5.227  tac 6.165  persist 8.054
+step  20000  train 0.2161  | policy_structured: particle RMS mm  mean 4.303  one 5.396  tac 5.999  persist 8.054
+             (5422 s)
+wrote /home/alex/workspaces/tac/gnoci_v2/training/dit/runs/polstruct_w256_d6

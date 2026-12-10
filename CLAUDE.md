@@ -152,27 +152,40 @@ from day one** as `(B, N, 3)`, and velocity is implicit (Verlet: `v = x_current 
 - `examples/` — `box.py`, `joint.py`, `length.py`, `gnoci.py` (open a pyvista
   window; need a display). `assets/box.gif` is a headless recording of the box rollout,
   embedded in the README.
-- `gnoci_v2/` — the current robot: `desc/robot.xml` + meshes, `run.py` (tac rollout in a
-  pyvista window), `generate_rollouts.py` (MuJoCo ground-truth dataset), `match_rollout.py`
-  (one MuJoCo rollout vs `match_state` per reading, side-by-side video in `recordings/`) and
-  `estimate_rollout.py` (same, but tac starts from `match_state` and is rolled forward with
-  `Simulator.estimate`, actuator targets = measured joint angles) and `command_rollout.py`
-  (from `match_state`, then open loop: `Simulator.step` driven by the recorded commands, no
-  readings; the bare XPBD prior) and `policy_rollout.py` (a trained gnoci-v2 PPO policy, default
-  checkpoint `spent-holy-fail` in the sibling checkout, restored with orbax + brax, drives the
-  env with a held `--command`; tracked with `estimate` as estimate_rollout; logs true vs tac
-  base x, y and forward velocity (IMU-site velocity along IMU x) to a `.csv`; `--imu-alpha` 0.1 by default: a hard gravity reading makes the body jitter with its noise;
-  `plot_policy_rollout.py` plots the log) and `tac_policy_rollout.py` (the same policy closed loop *in tac*: its
-  33-dim obs built from `sim.observe` + command, last action, gait clock; 10 ms action latency;
-  env sensor noise; MuJoCo's own policy rollout beside it for reference). All take `--speed` (video playback, 0.25 = 4x slower).
+- `gnoci_v2/` — the current robot. Layout:
+  - top level, shared modules: `desc/robot.xml` + meshes; `paths.py` (folders as constants:
+    `MJCF`, `DATASET`, `RECORDINGS`, `BASELINE_RUNS`, `GNOCI_ROOT` = the sibling gnoci-v2
+    checkout); `generate_rollouts.py` (MuJoCo dataset; `--actions uniform | ou | interp |
+    mixed | policy | policy_structured`); `tac_env.py` (`GnociV2TacEnv`: the robot as a
+    batched tac env in the dataset's terms, untrained parameters, IMU α 0.1, 10 ms actuator
+    latency built in: `reset(obs)`, `step(state, a, a_prev)`, `track_step(state, obs, a,
+    a_prev)` (the same step with `Simulator.estimate`), `observe`, `upright`, `targets`);
+    `policy.py` (`load_policy`, `DEFAULT_CHECKPOINT` =
+    `spent-holy-fail`, restored with orbax + brax). `dataset/` holds the `.npz` datasets and
+    their particle caches (`.particles.npz`).
+  - `scripts/` — `dit_rollout.py` (a PPO policy walks in MuJoCo; the tac + DiT world model,
+    and tac alone, replay its actions and run the policy closed loop; videos, `.npz` and
+    plots into `recordings/dit/`) and `plot_rollout.py`. Scripts import the shared modules
+    by putting `gnoci_v2/` on `sys.path` (it is not a package: the installed sim package is
+    also called `gnoci_v2`).
+  - `training/dit/` — the particle-space DiT flow world model (tac prior, or `--prior none`
+    for the baseline without physics); see its `README.md`.
+  - `training/baseline/` — the observation-space baseline: the DiT pipeline (same data,
+    cached tracked states, split, flow loss and settings) on the states' readings, with an
+    MLP. `train_diffusion.py` (`runs/{tag}/`; `--prior tac|none`) and `obs_world_model.py`
+    (`ObsWorldModel`: tac's step, the MLP's next reading, `track_step` to it; the DiT world
+    model's interface, so `eval_rollout.py` and `dit_rollout.py` run baseline runs too).
+  - Experiment history: `log.md`; the method: `diffusion-model.md` (repo root). The earlier
+    experiments (fitted tac parameters, self-forcing, context noise, velocity gains, the
+    tac-only rollout scripts) are on the branch `backup/dit-experiments`.
 
 ## Commands
 
 uv-managed project; the virtualenv is `.venv/` (Python ≥ 3.12). Prefer `.venv/bin/python`.
 
 ```bash
-# sync deps incl. the viz extra (a plain `uv sync` uninstalls pyvista/vtk)
-uv sync --extra viz
+# sync deps incl. the viz extra and the GPU jax (a plain `uv sync` uninstalls pyvista/vtk and the CUDA libs)
+uv sync --extra viz --extra cuda   # drop --extra cuda on a machine without an NVIDIA GPU
 
 # run an example (pyvista opens a window; needs a display)
 .venv/bin/python examples/box.py
@@ -182,7 +195,7 @@ uv sync --extra viz
 .venv/bin/python -m pytest src
 
 # generate MuJoCo rollouts of noisy sensor observations (o_0, a_0, …, o_T) as .npz into gnoci_v2/dataset/
-.venv/bin/python gnoci_v2/generate_rollouts.py --num-rollouts 1000 --steps 100
+.venv/bin/python gnoci_v2/generate_rollouts.py --num-rollouts 1000 --steps 100  # --actions ...
 ```
 
 `gnoci_v2/generate_rollouts.py` rolls out the gnoci-v2 joystick env with random actions and
@@ -196,8 +209,8 @@ gravity from x and y only and assume a tilt under 90°, so a fallen robot (e.g. 
 170°) reads like an upright one and `match_state` turns it into a plausible upright pose:
 fine in a video, but bad training data. Keep only `obs[e, :length[e]]` and also drop
 readings where `tac.model.estimate.upright(model, obs)` is False (the real robot has no
-`length`, so `upright` is the filter there). The rollout scripts mark such frames in the
-video ("INVALID: tilt > 60°") and save the mask as `upright` in the estimate/command `.npz`.
+`length`, so `upright` is the filter there). `cache_particles.py` does both and saves the
+result as `valid`.
 
 `gnoci-v2` (the MuJoCo sim package) is a **dev** dependency pointing to `../gnoci/gnoci-v2`,
 so it needs that sibling checkout; `playground` (mujoco_playground, needed by its envs) is

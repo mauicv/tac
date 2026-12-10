@@ -1,0 +1,48 @@
+obs_polstruct_none: policy 88990 train / 9900 val, policy_structured 258305 train / 29036 val
+normalisers: o_mu [-0.01360000018030405, -0.00570000009611249, 0.004800000227987766, 0.03849999979138374, 0.008899999782443047, -0.9884999990463257, -0.0575999990105629, -0.02800000086426735, -0.014399999752640724, 0.03750000149011612, -0.06520000100135803, 0.016200000420212746, -0.048700001090765, -0.018400000408291817, -0.0010000000474974513, 0.004600000102072954, -0.02070000022649765, 0.03139999881386757, 0.025100000202655792, 0.025100000202655792]  o_sd [1.5569000244140625, 2.7011001110076904, 1.5052000284194946, 0.11909999698400497, 0.07880000025033951, 0.026200000196695328, 0.07069999724626541, 0.0966000035405159, 0.1264999955892563, 0.0737999975681305, 0.08760000020265579, 0.10029999911785126, 1.4105000495910645, 1.5443999767303467, 2.4519999027252197, 1.36489999294281, 1.545199990272522, 2.3362998962402344, 0.010200000368058681, 0.011800000444054604]  d_sd [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]  r_sd [2.3524999618530273, 4.829999923706055, 1.3640999794006348, 0.05400000140070915, 0.030500000342726707, 0.008700000122189522, 0.027300000190734863, 0.030799999833106995, 0.04910000041127205, 0.028200000524520874, 0.030700000002980232, 0.04809999838471413, 2.0253000259399414, 2.209199905395508, 3.5297000408172607, 2.0355000495910645, 2.2314000129699707, 3.5792999267578125, 0.0038999998942017555, 0.004100000020116568]
+model: MLP, 2.16 M parameters
+step   5000  train 0.6758  | policy: RMS per group (rad/s, -, rad, rad/s, m)
+             mean     gyro 1.3279  gravity 0.0247  joint_pos 0.0265  joint_vel 1.3246  tof 0.0029
+             one      gyro 1.6627  gravity 0.0313  joint_pos 0.0340  joint_vel 1.7024  tof 0.0035
+             tac      gyro 1.4810  gravity 0.0286  joint_pos 0.0324  joint_vel 1.6203  tof 0.0045
+             persist  gyro 3.2138  gravity 0.0352  joint_pos 0.0355  joint_vel 2.6229  tof 0.0037
+step   5000  train 0.6758  | policy_structured: RMS per group (rad/s, -, rad, rad/s, m)
+             mean     gyro 1.3633  gravity 0.0255  joint_pos 0.0275  joint_vel 1.3770  tof 0.0030
+             one      gyro 1.6914  gravity 0.0317  joint_pos 0.0346  joint_vel 1.7342  tof 0.0038
+             tac      gyro 1.4751  gravity 0.0286  joint_pos 0.0343  joint_vel 1.7140  tof 0.0048
+             persist  gyro 3.1525  gravity 0.0358  joint_pos 0.0370  joint_vel 2.6297  tof 0.0040
+             (35 s)
+step  10000  train 0.6458  | policy: RMS per group (rad/s, -, rad, rad/s, m)
+             mean     gyro 1.3216  gravity 0.0247  joint_pos 0.0264  joint_vel 1.3183  tof 0.0029
+             one      gyro 1.6588  gravity 0.0312  joint_pos 0.0336  joint_vel 1.6805  tof 0.0035
+             tac      gyro 1.4810  gravity 0.0286  joint_pos 0.0324  joint_vel 1.6203  tof 0.0045
+             persist  gyro 3.2138  gravity 0.0352  joint_pos 0.0355  joint_vel 2.6229  tof 0.0037
+step  10000  train 0.6458  | policy_structured: RMS per group (rad/s, -, rad, rad/s, m)
+             mean     gyro 1.3329  gravity 0.0252  joint_pos 0.0271  joint_vel 1.3605  tof 0.0029
+             one      gyro 1.6722  gravity 0.0316  joint_pos 0.0340  joint_vel 1.7068  tof 0.0037
+             tac      gyro 1.4751  gravity 0.0286  joint_pos 0.0343  joint_vel 1.7140  tof 0.0048
+             persist  gyro 3.1525  gravity 0.0358  joint_pos 0.0370  joint_vel 2.6297  tof 0.0040
+             (60 s)
+step  15000  train 0.6259  | policy: RMS per group (rad/s, -, rad, rad/s, m)
+             mean     gyro 1.3095  gravity 0.0246  joint_pos 0.0261  joint_vel 1.3060  tof 0.0029
+             one      gyro 1.6452  gravity 0.0311  joint_pos 0.0333  joint_vel 1.6641  tof 0.0035
+             tac      gyro 1.4810  gravity 0.0286  joint_pos 0.0324  joint_vel 1.6203  tof 0.0045
+             persist  gyro 3.2138  gravity 0.0352  joint_pos 0.0355  joint_vel 2.6229  tof 0.0037
+step  15000  train 0.6259  | policy_structured: RMS per group (rad/s, -, rad, rad/s, m)
+             mean     gyro 1.3165  gravity 0.0249  joint_pos 0.0269  joint_vel 1.3438  tof 0.0029
+             one      gyro 1.6567  gravity 0.0314  joint_pos 0.0339  joint_vel 1.6971  tof 0.0036
+             tac      gyro 1.4751  gravity 0.0286  joint_pos 0.0343  joint_vel 1.7140  tof 0.0048
+             persist  gyro 3.1525  gravity 0.0358  joint_pos 0.0370  joint_vel 2.6297  tof 0.0040
+             (80 s)
+step  20000  train 0.6177  | policy: RMS per group (rad/s, -, rad, rad/s, m)
+             mean     gyro 1.3054  gravity 0.0245  joint_pos 0.0261  joint_vel 1.3050  tof 0.0028
+             one      gyro 1.6296  gravity 0.0309  joint_pos 0.0331  joint_vel 1.6538  tof 0.0034
+             tac      gyro 1.4810  gravity 0.0286  joint_pos 0.0324  joint_vel 1.6203  tof 0.0045
+             persist  gyro 3.2138  gravity 0.0352  joint_pos 0.0355  joint_vel 2.6229  tof 0.0037
+step  20000  train 0.6177  | policy_structured: RMS per group (rad/s, -, rad, rad/s, m)
+             mean     gyro 1.3095  gravity 0.0248  joint_pos 0.0268  joint_vel 1.3391  tof 0.0029
+             one      gyro 1.6353  gravity 0.0310  joint_pos 0.0336  joint_vel 1.6820  tof 0.0035
+             tac      gyro 1.4751  gravity 0.0286  joint_pos 0.0343  joint_vel 1.7140  tof 0.0048
+             persist  gyro 3.1525  gravity 0.0358  joint_pos 0.0370  joint_vel 2.6297  tof 0.0040
+             (100 s)
+wrote /home/alex/workspaces/tac/gnoci_v2/training/baseline/runs/obs_polstruct_none

@@ -27,3 +27,8 @@ build
 # generated rollout datasets
 data/
 *.npz
+
+# trained model weights
+*.msgpack
+diffusion-model.md
+log.md

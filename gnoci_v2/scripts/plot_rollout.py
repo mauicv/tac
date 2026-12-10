@@ -1,11 +1,11 @@
-"""Plot policy_rollout.py's log: true (MuJoCo) vs tac-estimated base x, y and forward velocity.
+"""Plot a dit_rollout.py run: true (MuJoCo) vs world-model base x, y and forward velocity.
 
 Four panels: the top-down path, x and y against time, and the forward velocity against
 time (per control step, thin, and a 0.5 s moving average, thick). Steps after a fall are
 shaded. Writes <npz stem>.png next to the .npz.
 
 Usage:
-  .venv/bin/python gnoci_v2/plot_policy_rollout.py gnoci_v2/recordings/policy_spent-holy-fail_seed0.npz
+  .venv/bin/python gnoci_v2/scripts/plot_rollout.py gnoci_v2/recordings/dit/<run>.npz   (dit_rollout.py calls it)
 """
 
 import argparse
@@ -59,20 +59,22 @@ def end_labels(ax, ends) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("npz", type=pathlib.Path)
-    args = parser.parse_args()
+    plot(parser.parse_args().npz)
 
-    d = np.load(args.npz)
+
+def plot(npz: pathlib.Path) -> None:
+    d = np.load(npz)
     dt, L = float(d["dt"]), int(d["length"])
     true_xy, tac_xy = d["true_xy"], d["tac_xy"]
     true_v, tac_v = d["true_forward_vel"], d["tac_forward_vel"]
     t = np.arange(len(true_v)) * dt
-    n = max(1, round(SMOOTH_S / dt))
+    n = max(1, min(round(SMOOTH_S / dt), len(true_v)))
     cmd = d["command"] if "command" in d.files else None
 
     fig, axes = plt.subplots(2, 2, figsize=(12, 8), constrained_layout=True)
     (ax_path, ax_v), (ax_x, ax_y) = axes
     fig.patch.set_facecolor("white")
-    title = args.npz.stem + (f"   command vx={cmd[0]:g} vy={cmd[1]:g} yaw={cmd[2]:g}" if cmd is not None else "")
+    title = npz.stem + (f"   command vx={cmd[0]:g} vy={cmd[1]:g} yaw={cmd[2]:g}" if cmd is not None else "")
     fig.suptitle(title, x=0.01, ha="left", color=TEXT, fontsize=12)
 
     # Top-down path.
@@ -120,7 +122,7 @@ def main() -> None:
             ax.annotate("fallen", (t[L], 1), xycoords=("data", "axes fraction"), xytext=(4, -12),
                         textcoords="offset points", color=TEXT2, fontsize=9)
 
-    out = args.npz.with_suffix(".png")
+    out = npz.with_suffix(".png")
     fig.savefig(out, dpi=130)
     print(f"wrote {out}")
 

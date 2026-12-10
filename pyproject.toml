@@ -14,6 +14,8 @@ dependencies = [
 
 [project.optional-dependencies]
 viz = ["pyvista", "numpy<2"]
+# NVIDIA GPU: jax with its matching CUDA 12 libraries (pip wheels; needs a recent driver)
+cuda = ["jax[cuda12]"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -13,6 +13,22 @@ arguments: by default actuators 10 ms (5 substeps), IMU 5 ms -> 6 ms (3 substeps
 gnoci-v2 sim_mj/randomize.py, is only applied by the training runner, not here.) Rollouts
 differ only in their random actions and noise.
 
+Actions (--actions), per joint, in [-1, 1]:
+  uniform  i.i.d. uniform each 20 ms step (the original dataset): white noise, mostly
+           cancelled by the servo before it moves the joint far
+  ou       Ornstein-Uhlenbeck: a_{t+1} = rho a_t + sqrt(1 - rho^2) sigma eps, rho = exp(-dt / tau),
+           tau log-uniform in --ou-tau per rollout and joint, stationary std --ou-sigma; clipped
+  interp   piecewise linear through random knots (uniform in [-1, 1]) spaced log-uniform in
+           --knot-spacing seconds per rollout and joint: ramps and holds, big slow moves
+  mixed    a third of the rollouts each of uniform, ou, interp (`action_type` 0, 1, 2)
+  policy   a trained gnoci-v2 policy (--checkpoint) with the env's random joystick command
+           per rollout (held for the rollout), plus optional OU exploration noise
+           (--policy-noise, std): walking data
+  policy_structured
+           the policy plus structured noise on its actions: per rollout ou or interp
+           (half each, `action_type` 1, 2) scaled by an amplitude log-uniform in
+           --noise-amplitude: walking, stumbles and recoveries
+
 Observations are the sensor part of the policy observation, with the env's sensor noise,
 i.e. what the real robot measures:
 
@@ -32,7 +48,7 @@ OBS_SLICE below; they don't record the ToF readings yet.
 
 Saved arrays (`.npz`, float32):
   obs      (E, T+1, 20)  noisy observations o_0 … o_T
-  action   (E, T, 6)     random actions in [-1, 1]; motor target = default_pose + action_scale * a
+  action   (E, T, 6)     actions in [-1, 1] (--actions); motor target = default_pose + action_scale * a
   fallen   (E, T+1)      env termination condition (tilt > 60° or base < 0.15 m) at each step
   length   (E,)          valid observations per rollout: steps before the first fall (T+1 if none)
   sim_qpos, sim_qvel (E, T+1, 13 / 12)   only with --save-sim-state: noiseless MuJoCo state,
@@ -56,6 +72,7 @@ from mujoco import mjx
 from mujoco_playground._src import mjx_env
 
 from gnoci_v2.sim_mj.joystick import GnociV2Joystick
+from paths import DATASET
 
 # Indices of the sensor readings in the 33-dim policy obs
 # [gyro 3 | gravity 3 | command 3 | joint_pos 6 | joint_vel 6 | last_act 6 | phase 4 | tof 2].
@@ -115,6 +132,34 @@ def reset_home(env, rng):
     return state.replace(data=data, obs=obs, info=info)
 
 
+ACTION_TYPES = ("uniform", "ou", "interp")
+
+
+def structured_actions(kind: str, E: int, T: int, nu: int, dt: float, rng: np.random.Generator,
+                       ou_tau=(0.05, 0.5), ou_sigma=0.5, knot_spacing=(0.06, 0.6)) -> np.ndarray:
+    """(E, T, nu) actions in [-1, 1] of one of ACTION_TYPES."""
+    if kind == "uniform":
+        return rng.uniform(-1, 1, (E, T, nu))
+    log_uniform = lambda lo_hi, shape: np.exp(rng.uniform(*np.log(lo_hi), shape))
+    if kind == "ou":
+        rho = np.exp(-dt / log_uniform(ou_tau, (E, nu)))                     # (E, nu)
+        a = np.empty((E, T, nu))
+        a[:, 0] = rng.normal(0, ou_sigma, (E, nu))                             # stationary start
+        for t in range(1, T):
+            a[:, t] = rho * a[:, t - 1] + np.sqrt(1 - rho**2) * ou_sigma * rng.normal(size=(E, nu))
+        return np.clip(a, -1, 1)
+    if kind == "interp":
+        a = np.empty((E, T, nu))
+        t_grid = np.arange(T) * dt
+        for e in range(E):
+            for j in range(nu):
+                gap = log_uniform(knot_spacing, ())
+                knots = np.arange(-rng.uniform(0, gap), t_grid[-1] + gap, gap)
+                a[e, :, j] = np.interp(t_grid, knots, rng.uniform(-1, 1, len(knots)))
+        return a
+    raise ValueError(kind)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--num-rollouts", type=int, default=1000)
@@ -125,8 +170,18 @@ def main() -> None:
     parser.add_argument("--noise-level", type=float, default=1.0, help="Scales the env's sensor noise; 0 = clean.")
     parser.add_argument("--action-latency-ms", type=float, default=10.0, help="Actuator latency (measured ~10 ms).")
     parser.add_argument("--imu-latency-ms", type=float, default=5.0, help="IMU latency (measured ~5 ms).")
+    parser.add_argument("--actions", choices=ACTION_TYPES + ("mixed", "policy", "policy_structured"), default="uniform")
+    parser.add_argument("--noise-amplitude", type=float, nargs=2, default=(0.05, 0.6),
+                        help="--actions policy_structured: range of the per-rollout noise amplitude (log-uniform).")
+    parser.add_argument("--ou-tau", type=float, nargs=2, default=(0.05, 0.5), help="OU time constant range (s).")
+    parser.add_argument("--ou-sigma", type=float, default=0.5, help="OU stationary std (before clipping).")
+    parser.add_argument("--knot-spacing", type=float, nargs=2, default=(0.06, 0.6), help="interp knot spacing range (s).")
+    parser.add_argument("--checkpoint", type=pathlib.Path, default=None,
+                        help="--actions policy: the checkpoint (default: policy.DEFAULT_CHECKPOINT).")
+    parser.add_argument("--policy-noise", type=float, default=0.0,
+                        help="--actions policy: std of OU exploration noise added to its actions.")
     parser.add_argument("--save-sim-state", action="store_true", help="Also save noiseless qpos/qvel.")
-    parser.add_argument("--out", type=pathlib.Path, default=pathlib.Path(__file__).parent / "dataset" / "gnoci_v2_rollouts.npz")
+    parser.add_argument("--out", type=pathlib.Path, default=DATASET / "gnoci_v2_rollouts.npz")
     args = parser.parse_args()
 
     env = make_env(args.impl, args.noise_level, args.action_latency_ms, args.imu_latency_ms)
@@ -143,18 +198,34 @@ def main() -> None:
             rec["sim_qvel"] = state.data.qvel
         return rec
 
-    def control_step(carry, _):
-        state, rng = carry
-        rng, act_rng = jax.random.split(rng)
-        action = jax.random.uniform(act_rng, (B, nu), minval=-1.0, maxval=1.0)
+    with_policy = args.actions in ("policy", "policy_structured")
+    if with_policy:
+        from policy import DEFAULT_CHECKPOINT, load_policy
+        policy, _, obs_size = load_policy(args.checkpoint or DEFAULT_CHECKPOINT)
+        assert obs_size == env.observation_size["state"][0], obs_size
+        policy = jax.vmap(policy)
+    rho_noise = float(np.exp(-env.dt / 0.1))  # exploration noise: OU, tau 0.1 s
+
+    def control_step(carry, given):
+        state, noise, rng = carry
+        if args.actions == "policy":
+            rng, n_rng = jax.random.split(rng)
+            noise = rho_noise * noise + np.sqrt(1 - rho_noise**2) * args.policy_noise * \
+                jax.random.normal(n_rng, noise.shape)
+            action = jp.clip(policy(state.obs["state"]) + noise, -1.0, 1.0)
+        elif args.actions == "policy_structured":
+            action = jp.clip(policy(state.obs["state"]) + given, -1.0, 1.0)
+        else:
+            action = given
         state = jax.vmap(env.step)(state, action)  # no reset on done: the rollout continues
-        return (state, rng), {**record(state), "action": action}
+        return (state, noise, rng), {**record(state), "action": action}
 
     @jax.jit
-    def rollout(rng):
+    def rollout(rng, actions):  # actions (T, B, nu), ignored for the policy
         rng, reset_rng = jax.random.split(rng)
         state = jax.vmap(lambda r: reset_home(env, r))(jax.random.split(reset_rng, B))
-        _, steps = jax.lax.scan(control_step, (state, rng), None, length=T)
+        noise = jp.zeros((B, nu))
+        _, steps = jax.lax.scan(control_step, (state, noise, rng), actions, length=T)
         first = record(state)
         # (T, B, …) -> (B, T, …), with o_0 prepended to the per-state arrays.
         out = {k: jp.concatenate([first[k][:, None], jp.swapaxes(steps[k], 0, 1)], axis=1) for k in first}
@@ -162,17 +233,37 @@ def main() -> None:
         return out
 
     rng = jax.random.PRNGKey(args.seed)
+    np_rng = np.random.default_rng(args.seed)
+    num_batches = -(-args.num_rollouts // B)
+    E = num_batches * B
+    if args.actions == "mixed":
+        action_type = np.arange(E) % 3
+    elif args.actions == "policy_structured":
+        action_type = 1 + np.arange(E) % 2                               # ou, interp
+    else:
+        action_type = np.full(E, ACTION_TYPES.index(args.actions) if args.actions in ACTION_TYPES else -1)
+    all_actions = np.zeros((E, T, nu), np.float32)
+    for i, kind in enumerate(ACTION_TYPES):
+        sel = action_type == i
+        if sel.any():
+            all_actions[sel] = structured_actions(kind, int(sel.sum()), T, nu, float(env.dt), np_rng,
+                                                  args.ou_tau, args.ou_sigma, args.knot_spacing)
+    if args.actions == "policy_structured":                              # noise added to the policy
+        amp = np.exp(np_rng.uniform(*np.log(args.noise_amplitude), E)).astype(np.float32)
+        all_actions *= amp[:, None, None]
     batches = []
     start = time.time()
-    num_batches = -(-args.num_rollouts // B)
     for i in range(num_batches):
         rng, batch_rng = jax.random.split(rng)
-        batches.append(jax.device_get(rollout(batch_rng)))
+        batches.append(jax.device_get(rollout(batch_rng, jp.asarray(np.swapaxes(all_actions[i * B:(i + 1) * B], 0, 1)))))
         print(f"\r{min((i + 1) * B, args.num_rollouts):>7} rollouts  {time.time() - start:6.1f} s", end="", flush=True)
     print()
 
     data = {k: np.concatenate([b[k] for b in batches])[: args.num_rollouts] for k in batches[0]}
     data = {k: v.astype(np.float32) if v.dtype.kind == "f" else v for k, v in data.items()}
+    if args.actions == "policy_structured":
+        data["noise_amplitude"] = amp[: args.num_rollouts]
+    data["action_type"] = action_type[: args.num_rollouts].astype(np.int8)  # index in ACTION_TYPES; -1 = policy
 
     fallen = data["fallen"]
     data["length"] = np.where(fallen.any(axis=1), fallen.argmax(axis=1), T + 1).astype(np.int32)
@@ -189,6 +280,8 @@ def main() -> None:
         "action_latency_ms": np.float32(action_delay * SIM_DT_MS),
         "imu_latency_ms": np.float32(imu_delay * SIM_DT_MS),
         "seed": np.int64(args.seed),
+        "actions": np.array(args.actions),
+        "policy_noise": np.float32(args.policy_noise),
     }
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
