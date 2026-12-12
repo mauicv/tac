@@ -37,12 +37,12 @@ from world_model import WorldModel  # noqa: E402
 HORIZONS = (1, 5, 10, 25, 50)
 
 
-def load_world_model(run, samples):
+def load_world_model(run, samples, sample_steps=None, num_iter=20):
     if (RUNS / run).is_dir():
-        return WorldModel(RUNS / run, samples=samples)
+        return WorldModel(RUNS / run, samples, sample_steps, num_iter)
     sys.path.append(str(BASELINE_RUNS.parent))
     from obs_world_model import ObsWorldModel
-    return ObsWorldModel(BASELINE_RUNS / run, samples=samples)
+    return ObsWorldModel(BASELINE_RUNS / run, samples, sample_steps, num_iter)
 TEST = [DATASET / f"gnoci_v2_test_{n}.npz" for n in ("policy", "policy_structured")]
 
 
@@ -53,12 +53,14 @@ def main() -> None:
     parser.add_argument("--horizon", type=int, default=50)
     parser.add_argument("--starts", type=int, default=128, help="Start points per dataset.")
     parser.add_argument("--samples", type=int, default=4, help="DiT samples averaged per step.")
+    parser.add_argument("--sample-steps", type=int, default=None, help="Euler steps per sample (default: the run's).")
+    parser.add_argument("--num-iter", type=int, default=20, help="tac solver iterations per substep.")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
     H = args.horizon
     horizons = [h for h in HORIZONS if h <= H]
 
-    models = {r: load_world_model(r, args.samples) for r in args.runs}
+    models = {r: load_world_model(r, args.samples, args.sample_steps, args.num_iter) for r in args.runs}
     env = next(iter(models.values())).env
     sets = load(args.test, 1.0, 0)                                      # every rollout can start
     rng = np.random.default_rng(args.seed)

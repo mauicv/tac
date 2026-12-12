@@ -24,10 +24,11 @@ from train_diffusion import VelocityNet, context, readings, sample
 
 
 class ObsWorldModel:
-    def __init__(self, run: pathlib.Path, samples: int = 4, sample_steps: int | None = None):
+    def __init__(self, run: pathlib.Path, samples: int = 4, sample_steps: int | None = None,
+                 num_iter: int = 20):
         cfg = json.loads((run / "config.json").read_text())
         a = self.args = cfg["args"]
-        self.env = env = GnociV2TacEnv()
+        self.env = env = GnociV2TacEnv(num_iter=num_iter)
         model = VelocityNet(20, 20 + 20 + 2 * env.action_size, a["width"], a["depth"], nnx.Rngs(0))
         state = nnx.state(model)
         nnx.replace_by_pure_dict(state, serialization.from_bytes(nnx.to_pure_dict(state),

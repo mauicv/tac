@@ -1,0 +1,53 @@
+# The gnoci_v2 experiments as an installable package, for running them away from this
+# checkout (e.g. Colab):
+#
+#   pip install "gnoci-tac @ git+https://github.com/mauicv/tac.git@<branch>#subdirectory=gnoci_v2"
+#   python -m gnoci_tac.training.rl.ppo_dreamer --help
+#
+# It installs this folder as the package `gnoci_tac` (not `gnoci_v2`: that is the MuJoCo sim
+# package's name), with the robot description, and pulls tac and the sim package from git.
+# The scripts keep importing their neighbours by putting their own folders on sys.path, so
+# they run the same installed or from the checkout. Data (datasets, particle caches, DiT
+# runs) is not included: pass it by path.
+#
+# Local development does not use this file: the repo root's pyproject + uv as before
+# (don't run `uv` from inside this folder: it would take this as the project).
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gnoci-tac"
+version = "0.0.1"
+description = "gnoci v2 world-model experiments on tac (installable copy of tac/gnoci_v2)"
+requires-python = ">=3.11"
+dependencies = [
+    "tac @ git+https://github.com/mauicv/tac.git@test/wmrl",
+    "gnoci-v2 @ git+https://github.com/mauicv/gnoci-v2.git@feature/tof-sensors",
+    # The versions this was developed with (brax <= 0.14.2 needs jax < 0.10).
+    "jax[cuda12]==0.7.1",
+    "flax==0.12.0",
+    "optax==0.2.9",
+    "brax==0.14.2",
+    "playground==0.2.0",
+    "mujoco==4.0.1",
+    "mujoco-mjx==4.0.1",
+    "orbax-checkpoint",
+    "ml-collections",
+    "numpy",
+]
+
+[tool.setuptools]
+package-dir = { "gnoci_tac" = "." }
+packages = [
+    "gnoci_tac",
+    "gnoci_tac.scripts",
+    "gnoci_tac.training",
+    "gnoci_tac.training.baseline",
+    "gnoci_tac.training.dit",
+    "gnoci_tac.training.rl",
+]
+
+[tool.setuptools.package-data]
+gnoci_tac = ["desc/robot.xml", "desc/stls/*.stl"]

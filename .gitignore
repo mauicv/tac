@@ -32,3 +32,6 @@ data/
 *.msgpack
 diffusion-model.md
 log.md
+tac-rl-plan.md
+*recordings/
+*runs/

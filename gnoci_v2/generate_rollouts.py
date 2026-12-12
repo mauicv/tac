@@ -91,7 +91,10 @@ SIM_DT_MS = 2.0  # the joystick env's sim_dt, checked in make_env
 
 
 def make_env(impl="jax", noise_level=1.0, action_latency_ms=10.0, imu_latency_ms=5.0) -> GnociV2Joystick:
-    """The joystick env with pushes off and fixed latencies, rounded to whole substeps."""
+    """The joystick env without domain randomisation: pushes off, no per-episode IMU error
+    (frame tilt, gyro bias), fixed latencies rounded to whole substeps. (The physics
+    randomiser is only applied by gnoci-v2's training runner, never here.) Sensor noise
+    stays: it is measurement noise, as on the real robot."""
     action_delay = int(action_latency_ms / SIM_DT_MS + 0.5)  # substeps, round half up
     imu_delay = int(imu_latency_ms / SIM_DT_MS + 0.5)
     env = GnociV2Joystick(
@@ -99,6 +102,8 @@ def make_env(impl="jax", noise_level=1.0, action_latency_ms=10.0, imu_latency_ms
             "impl": impl,
             "noise_config.level": noise_level,
             "push_config.enable": False,
+            "imu_bias_config.tilt": 0.0,
+            "imu_bias_config.gyro_bias": 0.0,
             # Single-value ranges: the same delay in every episode.
             "latency_config.action_delay_range": [action_delay, action_delay],
             "latency_config.imu_delay_range": [imu_delay, imu_delay],

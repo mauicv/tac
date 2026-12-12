@@ -58,6 +58,36 @@ def make_tracker(env):
     return track
 
 
+def cache_dataset(env, track, path: pathlib.Path, batch: int) -> pathlib.Path:
+    """Track one dataset's rollouts (`track` from make_tracker(env)), `batch` at a time, and
+    write {dataset}.particles.npz."""
+    d = np.load(path)
+    obs, action, length = d["obs"], d["action"], d["length"]
+    E, T1, _ = obs.shape
+    x = np.empty((E, T1, env.model.masses.num_points, 3), np.float32)
+    prior = np.empty_like(x)
+    t0 = time.time()
+    for i in range(0, E, batch):
+        j = min(i + batch, E)
+        pad = lambda a: np.concatenate([a[i:j], np.repeat(a[j - 1:j], batch - (j - i), 0)])
+        x[i:j], prior[i:j] = (np.asarray(a)[:j - i] for a in track(pad(obs), pad(action)))
+        print(f"\r{path.name}: {j}/{E} rollouts  {time.time() - t0:6.1f} s", end="", flush=True)
+    print()
+
+    up = np.asarray(env.upright(jp.asarray(obs.reshape(E * T1, -1)))).reshape(E, T1)
+    ok = (np.arange(T1)[None] < length[:, None]) & up
+    valid = np.zeros_like(ok)
+    valid[:, 1:] = ok[:, 1:] & ok[:, :-1]
+    valid &= np.isfinite(x).all((-1, -2)) & np.isfinite(prior).all((-1, -2))
+
+    out_path = particles_path(path)
+    np.savez(out_path, x=x, prior=prior, valid=valid)
+    innov = np.linalg.norm(x - prior, axis=-1)[valid].mean()
+    print(f"wrote {out_path}: {valid.sum()} valid steps; mean |estimate - prior| per particle "
+          f"{innov * 1000:.2f} mm")
+    return out_path
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("data", type=pathlib.Path, nargs="+")
@@ -67,30 +97,7 @@ def main() -> None:
     env = GnociV2TacEnv()
     track = make_tracker(env)
     for path in args.data:
-        d = np.load(path)
-        obs, action, length = d["obs"], d["action"], d["length"]
-        E, T1, _ = obs.shape
-        x = np.empty((E, T1, env.model.masses.num_points, 3), np.float32)
-        prior = np.empty_like(x)
-        t0 = time.time()
-        for i in range(0, E, args.batch):
-            j = min(i + args.batch, E)
-            pad = lambda a: np.concatenate([a[i:j], np.repeat(a[j - 1:j], args.batch - (j - i), 0)])
-            x[i:j], prior[i:j] = (np.asarray(a)[:j - i] for a in track(pad(obs), pad(action)))
-            print(f"\r{path.name}: {j}/{E} rollouts  {time.time() - t0:6.1f} s", end="", flush=True)
-        print()
-
-        up = np.asarray(env.upright(jp.asarray(obs.reshape(E * T1, -1)))).reshape(E, T1)
-        ok = (np.arange(T1)[None] < length[:, None]) & up
-        valid = np.zeros_like(ok)
-        valid[:, 1:] = ok[:, 1:] & ok[:, :-1]
-        valid &= np.isfinite(x).all((-1, -2)) & np.isfinite(prior).all((-1, -2))
-
-        out_path = particles_path(path)
-        np.savez(out_path, x=x, prior=prior, valid=valid)
-        innov = np.linalg.norm(x - prior, axis=-1)[valid].mean()
-        print(f"wrote {out_path}: {valid.sum()} valid steps; mean |estimate - prior| per particle "
-              f"{innov * 1000:.2f} mm")
+        cache_dataset(env, track, path, args.batch)
 
 
 if __name__ == "__main__":

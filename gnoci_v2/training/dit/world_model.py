@@ -23,10 +23,11 @@ from tac_env import GnociV2TacEnv
 
 
 class WorldModel:
-    def __init__(self, run: pathlib.Path, samples: int = 4, sample_steps: int | None = None):
+    def __init__(self, run: pathlib.Path, samples: int = 4, sample_steps: int | None = None,
+                 num_iter: int = 20):
         cfg = json.loads((run / "config.json").read_text())
         a = self.args = cfg["args"]
-        self.env = env = GnociV2TacEnv()
+        self.env = env = GnociV2TacEnv(num_iter=num_iter)
         m = env.model
         model = ParticleDiT(m.masses.num_points, env.action_size, a["width"], a["depth"], a["heads"],
                             rngs=nnx.Rngs(0))
